@@ -466,7 +466,7 @@ def inputs():
          "next": 12},
         {"why": "everyone has the first 6 ticks", "forget": 6, "next": 12},
         {"why": "settled ticks aren't compared, the ones after them are new", "first_tick": 0,
-         "samples": [b, b, c, c, a], "result": "new", "next": 15},
+         "samples": [b, c, c, c, a], "result": "new", "next": 15},
         {"why": "a kept tick still is", "first_tick": 3, "samples": [b, b], "result": "conflict",
          "next": 15},
         {"why": "the frames up to 21 were closed without it", "skip": 21, "next": 21},
@@ -474,6 +474,10 @@ def inputs():
          "samples": [c, c, a], "result": "new", "next": 24},
         {"why": "only late samples", "first_tick": 15, "samples": [a], "result": "nothing",
          "next": 24},
+        {"why": "two in time", "first_tick": 21, "samples": [a, b], "result": "new", "next": 27},
+        {"why": "the frame for 21 was closed with the sample", "skip": 24, "next": 27},
+        {"why": "so that one is settled too", "first_tick": 21, "samples": [c, b, c],
+         "result": "new", "next": 30},
     ]
     return {"ticks_per_sample": 3, "limit": 30, "steps": steps, "settled": settled}
 
@@ -543,10 +547,13 @@ def lobby():
         ("only unknown words", "1", "teleport", False, one, "server-too-old"),
         ("a delivery this game doesn't have", "1", "framed", False, simple, "server-too-old"),
         ("a game with one delivery", "1", both, False, simple, "1:forwarded"),
+        ("a word with a digit and a dash", "1", "frames-2,forwarded", False, one, "1:forwarded"),
         ("the best version of several", "1,2,3", both, False, newest, "2:forwarded"),
         ("a newer server", "2,3", both, False, one, "game-too-old"),
         ("an older server", "1", both, False, two, "server-too-old"),
         ("an older and a newer version", "1,3", both, False, two, "game-too-old"),
+        ("a version between this game's", "2", both, False, one | {"versions": [3, 1]},
+         "server-too-old"),
         ("11 is not 1", "11", both, False, one, "game-too-old"),
     ]
     # One grammar for all of the messages.
@@ -556,7 +563,7 @@ def lobby():
         ("a leading zero", "01", both), ("version 65536", "65536", both),
         ("a version twice", "1,1", both), ("no capabilities", "1", None),
         ("empty capabilities", "1", ""), ("a word twice", "1", "framed,framed"),
-        ("a capital letter", "1", "Framed"),
+        ("a capital letter", "1", "Framed"), ("also beside a good word", "1", "framed,Framed"),
     ]
     offers += [(why, v, c, False, one, "unreadable") for why, v, c in malformed]
     answers = [
@@ -958,6 +965,18 @@ def player_scripts():
         .get(frames(6, ([LEFT, HELD], []), need=9), "conflict", "racing", None)
         .get(peer(0, off, need=9), "phase", "racing", None)
         .script,
+        framed_racing("frames from before, after a gap and without a slot")
+        .get(frames(6, ([LEFT, HELD], []), need=9), "ok", "racing", None)
+        .get(frames(0, ([off, off], [0]), ([off, HELD], [0]), ([LEFT, HELD], []), need=9), "ok",
+             "racing", None)
+        .get(frames(12, ([HELD, HELD], [0]), need=9), "ok", "racing", None)
+        # Two without slot 1, and nobody said yet that it is out.
+        .get(frames(9, ([LEFT, None], []), ([LEFT, None], []), need=15), "ok", "racing", None)
+        .do("run", "racing", None,
+            inputs=ran(*[[off, off]] * 3, *[[off, HELD]] * 3, *[[LEFT, HELD]] * 3))
+        # What was run isn't kept, so it isn't compared.
+        .get(frames(0, ([HELD, off], [0]), need=15), "ok", "racing", None)
+        .script,
         framed("a first frame filled with something")
         .get(frames(0, ([HELD, off], [0]), need=3), "conflict", "ready", "ready")
         .get(frames(0, ([off, off], [0, 1]), need=3), "ok", "ready", None)
@@ -1045,6 +1064,13 @@ def player_scripts():
         .get(dropped(9), "ok", "racing", None)
         .get(peer(6, off, off), "conflict", "racing", None)
         .get(peer(6, off), "ok", "racing", None)
+        # Nobody goes twice, and who isn't in the race can't go.
+        .get(dropped(9) | {"number": 4}, "conflict", "racing", None)
+        .get(dropped(9, slot=2) | {"number": 4}, "conflict", "racing", None)
+        .script,
+        player("a departure before there is a race", place=place | {"slot": 1})
+        .do("quit", "leaving", "hello")
+        .get(dropped(0, slot=0) | {"number": 1, "received": 0}, "conflict", "leaving", "hello")
         .script,
         racing("the player leaves, and the first answer is lost")
         .do("quit", "leaving", "quit")
@@ -1070,6 +1096,11 @@ def player_scripts():
         .wait(9_900, "joining", "hello")
         .get(packet("start", RELAY, {"at": 0}, received=1), "phase", "joining", None,
              at=9_999)
+        .wait(10_000, "closed:link-lost", None)
+        .script,
+        player("the relay is there and doesn't acknowledge")
+        .get(alive(0), "ok", "joining", "hello", at=5_000)
+        .get(alive(0), "ok", "joining", "hello", at=9_999)
         .wait(10_000, "closed:link-lost", None)
         .script,
     ]
@@ -1157,6 +1188,13 @@ def relay_scripts():
         .get(report(0, both), "ok", "reporting", [None, None], at=2_500)
         .get(report(1, both), "ok", closed("agreed"), ["closed", "closed"])
         .sends(*((slot, "closed", {"verdict": "agreed"}, 3, 6) for slot in (0, 1)))
+        .script,
+        raced("a sample changes after everyone has it")
+        # Player 0 has none of player 1's input yet, and player 1 has all of the other's.
+        .get(input(1, samples=[HELD, HELD], need_tick=6), "conflict", "racing", [None, None])
+        .get(input(0, samples=[HELD, HELD, LEFT]), "ok", "racing", [None, None])
+        .sends((0, "peer-input", peer(1, 0, pad(), pad()), 0, 9),
+               (1, "peer-input", peer(0, 6, LEFT), 0, 6))
         .script,
         raced("a player reports, and its last input comes after that")
         .get(input(1, first_tick=6, n=1, need_tick=6), "ok", "racing", [None, None])

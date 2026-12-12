@@ -18,10 +18,13 @@
 "settled": [
   {"why": "a new track", "first_tick": 0, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 12},
   {"why": "everyone has the first 6 ticks", "forget": 6, "next": 12},
-  {"why": "settled ticks aren't compared, the ones after them are new", "first_tick": 0, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 15},
+  {"why": "settled ticks aren't compared, the ones after them are new", "first_tick": 0, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 15},
   {"why": "a kept tick still is", "first_tick": 3, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "conflict", "next": 15},
   {"why": "the frames up to 21 were closed without it", "skip": 21, "next": 21},
   {"why": "a late release, with the next sample in time", "first_tick": 15, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 24},
-  {"why": "only late samples", "first_tick": 15, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 24}
+  {"why": "only late samples", "first_tick": 15, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 24},
+  {"why": "two in time", "first_tick": 21, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 27},
+  {"why": "the frame for 21 was closed with the sample", "skip": 24, "next": 27},
+  {"why": "so that one is settled too", "first_tick": 21, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 30}
 ]
 }

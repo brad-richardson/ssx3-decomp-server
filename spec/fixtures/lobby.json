@@ -10,10 +10,12 @@
   {"why": "only unknown words", "S3NP": "1", "S3CAP": "teleport", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "server-too-old"},
   {"why": "a delivery this game doesn't have", "S3NP": "1", "S3CAP": "framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded"]}, "result": "server-too-old"},
   {"why": "a game with one delivery", "S3NP": "1", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded"]}, "result": "1:forwarded"},
+  {"why": "a word with a digit and a dash", "S3NP": "1", "S3CAP": "frames-2,forwarded", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "1:forwarded"},
   {"why": "the best version of several", "S3NP": "1,2,3", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [2, 1], "deliveries": ["forwarded"]}, "result": "2:forwarded"},
   {"why": "a newer server", "S3NP": "2,3", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "game-too-old"},
   {"why": "an older server", "S3NP": "1", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [2], "deliveries": ["forwarded"]}, "result": "server-too-old"},
   {"why": "an older and a newer version", "S3NP": "1,3", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [2], "deliveries": ["forwarded"]}, "result": "game-too-old"},
+  {"why": "a version between this game's", "S3NP": "2", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [3, 1], "deliveries": ["forwarded", "framed"]}, "result": "server-too-old"},
   {"why": "11 is not 1", "S3NP": "11", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "game-too-old"},
   {"why": "not a number", "S3NP": "1,x", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"},
   {"why": "an empty field", "S3NP": "", "S3CAP": "forwarded,framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"},
@@ -27,7 +29,8 @@
   {"why": "no capabilities", "S3NP": "1", "S3CAP": null, "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"},
   {"why": "empty capabilities", "S3NP": "1", "S3CAP": "", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"},
   {"why": "a word twice", "S3NP": "1", "S3CAP": "framed,framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"},
-  {"why": "a capital letter", "S3NP": "1", "S3CAP": "Framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"}
+  {"why": "a capital letter", "S3NP": "1", "S3CAP": "Framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"},
+  {"why": "also beside a good word", "S3NP": "1", "S3CAP": "framed,Framed", "known": false, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "unreadable"}
 ],
 "answers": [
   {"why": "a stock game", "S3NP": null, "S3CAP": null, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "stock"},
@@ -51,7 +54,8 @@
   {"why": "no capabilities", "S3NP": "1", "S3CAP": null, "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "malformed"},
   {"why": "empty capabilities", "S3NP": "1", "S3CAP": "", "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "malformed"},
   {"why": "a word twice", "S3NP": "1", "S3CAP": "framed,framed", "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "malformed"},
-  {"why": "a capital letter", "S3NP": "1", "S3CAP": "Framed", "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "malformed"}
+  {"why": "a capital letter", "S3NP": "1", "S3CAP": "Framed", "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "malformed"},
+  {"why": "also beside a good word", "S3NP": "1", "S3CAP": "framed,Framed", "build": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "malformed"}
 ],
 "pairs": [
   {"why": "both can do both", "a": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "b": {"versions": [1], "deliveries": ["forwarded", "framed"]}, "result": "1:forwarded"},
