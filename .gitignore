@@ -2,3 +2,10 @@
 /lobby.toml
 *.log
 .DS_Store
+/deploy/deploy.env
+/deploy/oci/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.bak
+*.tfplan

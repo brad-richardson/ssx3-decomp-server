@@ -1,0 +1,26 @@
+# The lobby in a container, with lobby.toml from the repository root:
+#   docker compose -f deploy/docker/compose.yaml up -d --build
+# The ports are the ones in lobby.example.toml. Docker's own firewall rules
+# bypass ufw, so limit who can connect somewhere else.
+name: ssx3-lobby
+services:
+  lobby:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: ssx3-lobby
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: "1.0"
+    pids_limit: 256
+    ports:
+      - "11000:11000/tcp"
+      - "10901:10901/tcp"
+      - "13505:13505/tcp"
+      - "3658-4657:3658-4657/udp"
+    volumes:
+      - ../../lobby.toml:/lobby.toml:ro

@@ -1,0 +1,47 @@
+#cloud-config
+# First boot: key-only ssh, automatic security updates and a closed firewall.
+# deploy/scripts/deploy-lobby.sh opens the game ports. Who can reach them, and
+# ssh, is decided in the security list (network.tf).
+hostname: ssx3-lobby
+manage_etc_hosts: true
+
+ssh_pwauth: false
+disable_root: true
+
+package_update: true
+package_upgrade: true
+packages:
+  - curl
+  - ufw
+  - unattended-upgrades
+
+write_files:
+  # sshd keeps the first value it reads, so this must sort first.
+  - path: /etc/ssh/sshd_config.d/00-ssx3-lobby.conf
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+  # Reboots at 03:00 when an update needs it, which drops running races.
+  - path: /etc/apt/apt.conf.d/99ssx3-lobby
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      Unattended-Upgrade::Automatic-Reboot "true";
+      Unattended-Upgrade::Automatic-Reboot-Time "03:00";
+
+runcmd:
+  - [systemctl, restart, ssh]
+  # OCI's Ubuntu images come with iptables rules that reject everything but
+  # ssh. Replace them with ufw.
+  - systemctl disable --now netfilter-persistent || true
+  - [iptables, -F]
+  - [iptables, -X]
+  - [ip6tables, -F]
+  - [ip6tables, -X]
+  - [rm, -f, /etc/iptables/rules.v4]
+  - [rm, -f, /etc/iptables/rules.v6]
+  - [ufw, default, deny, incoming]
+  - [ufw, default, allow, outgoing]
+  - [ufw, allow, 22/tcp]
+  - [ufw, --force, enable]

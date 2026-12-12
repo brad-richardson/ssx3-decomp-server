@@ -1,0 +1,19 @@
+# Copy to terraform.tfvars, which git ignores, and fill in.
+
+config_profile      = "DEFAULT"
+region              = "us-ashburn-1" # your tenancy's home region
+tenancy_ocid        = "ocid1.tenancy.oc1..REPLACE"
+compartment_ocid    = "ocid1.compartment.oc1..REPLACE"
+availability_domain = "XXXX:US-ASHBURN-AD-1"
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+budget_alert_email  = "you@example.com"
+
+# Who can reach ssh: your own address.
+admin_cidrs = [
+  # "192.0.2.10/32",
+]
+
+# Who can reach the game ports. Start with your own address, then add friends.
+player_cidrs = [
+  # "192.0.2.10/32",
+]

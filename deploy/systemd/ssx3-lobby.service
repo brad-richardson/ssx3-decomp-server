@@ -1,0 +1,30 @@
+[Unit]
+Description=SSX 3 lobby server and relay (experimental)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# deploy/scripts/deploy-lobby.sh creates this user.
+User=ssx3-lobby
+Group=ssx3-lobby
+ExecStart=/usr/local/bin/ssx3-lobby /etc/ssx3-lobby/lobby.toml
+Restart=on-failure
+RestartSec=5
+
+# The server only needs the network: every port is above 1024 and it keeps
+# everything in memory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=512M
+TasksMax=256
+# Two TCP connections per player and a relay socket per pair go past the
+# default of 1024.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
