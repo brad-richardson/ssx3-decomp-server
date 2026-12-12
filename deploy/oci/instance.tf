@@ -47,9 +47,11 @@ resource "oci_core_instance" "lobby" {
 
   lifecycle {
     # A newer Ubuntu image or an edited cloud-init.yaml would otherwise replace
-    # a running host on the next apply. To rebuild it on purpose:
+    # a running host on the next apply, and so would another availability
+    # domain. To rebuild it on purpose, in the domain from terraform.tfvars:
     # tofu apply -replace=oci_core_instance.lobby
     ignore_changes = [
+      availability_domain,
       source_details[0].source_id,
       metadata["user_data"],
     ]
