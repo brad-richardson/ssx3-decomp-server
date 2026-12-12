@@ -1,0 +1,18 @@
+{
+"version": 1,
+"fnv1a": [
+  {"text": "", "hash": "0xcbf29ce484222325"},
+  {"text": "a", "hash": "0xaf63dc4c8601ec8c"},
+  {"text": "foobar", "hash": "0x85944171f73967e8"}
+],
+"races": [
+  {"race": "30313233343536373839616263646566", "digest": "0xf8f9c6f2761ecfe5"},
+  {"race": "30313233343536373839616263646567", "digest": "0xb8966aa51df5808a"}
+],
+"block": {"rule": "byte i is i mod 251", "bytes": 3140, "hash": "0x5b76a775074446e9"},
+"states": [
+  {"random": [1, 2, 3, 4, 5, 6], "riders": [{"position": [1.0, -2.0, 3.5], "rotation": [0.0, 0.0, 0.5, 0.75], "velocity": [100.0, 0.0, -50.0], "score": 4150, "finish_tick": 0, "did_not_finish": false}, {"position": [1.0, -2.0, 3.5], "rotation": [0.0, 0.0, 0.5, 0.75], "velocity": [100.0, 0.0, -50.0], "score": 4150, "finish_tick": 0, "did_not_finish": false}], "ticks": 0, "hash": "0x2e04f8307192252d"},
+  {"random": [2, 2, 3, 4, 5, 7], "riders": [{"position": [1.0, -2.0, 3.5], "rotation": [0.0, 0.0, 0.5, 0.75], "velocity": [100.0, 0.0, -50.0], "score": 4150, "finish_tick": 0, "did_not_finish": false}, {"position": [2.0, -2.0, 3.5], "rotation": [0.0, 0.0, 0.5, 0.75], "velocity": [100.0, 0.0, -50.0], "score": -1, "finish_tick": 9, "did_not_finish": true}], "ticks": 1, "hash": "0xe5b9f647ae41dd81"},
+  {"random": [2, 2, 3, 4, 5, 7], "riders": [{"position": [2.0, -2.0, 3.5], "rotation": [0.0, 0.0, 0.5, 0.75], "velocity": [100.0, 0.0, -50.0], "score": -1, "finish_tick": 9, "did_not_finish": true}, {"position": [2.0, -2.0, 3.5], "rotation": [0.0, 0.0, 0.5, 0.75], "velocity": [100.0, 0.0, -50.0], "score": -1, "finish_tick": 9, "did_not_finish": true}], "ticks": 2, "hash": "0x455980b1c0b0d8da"}
+]
+}

@@ -1,0 +1,18 @@
+{
+"version": 1,
+"ticks_per_sample": 3,
+"limit": 30,
+"steps": [
+  {"why": "the first samples", "first_tick": 0, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 6},
+  {"why": "the same packet again", "first_tick": 0, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 6},
+  {"why": "one sample repeated, one new", "first_tick": 3, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 9},
+  {"why": "an old part that overlaps and nothing new", "first_tick": 3, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 9},
+  {"why": "after a gap", "first_tick": 12, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 9},
+  {"why": "inside a sample", "first_tick": 10, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "unaligned", "next": 9},
+  {"why": "another value for a tick that is here", "first_tick": 6, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "conflict", "next": 9},
+  {"why": "the right value for it, with more", "first_tick": 6, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 12},
+  {"why": "up to the limit", "first_tick": 12, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 30},
+  {"why": "past the limit", "first_tick": 30, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "too-far-ahead", "next": 30},
+  {"why": "past the limit, with a part before it", "first_tick": 27, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "too-far-ahead", "next": 30}
+]
+}

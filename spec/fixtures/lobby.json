@@ -1,0 +1,18 @@
+{
+"version": 1,
+"cases": [
+  {"why": "a stock server", "S3NP": null, "S3CAP": null, "known": false, "result": "stock"},
+  {"why": "one that was not stock before", "S3NP": null, "S3CAP": null, "known": true, "result": "changed"},
+  {"why": "capabilities without a version", "S3NP": null, "S3CAP": "forwarded,framed", "known": false, "result": "stock"},
+  {"why": "this version", "S3NP": "1", "S3CAP": "forwarded,framed", "known": false, "result": "race:forwarded,framed"},
+  {"why": "this version among others", "S3NP": "1,2", "S3CAP": "framed", "known": true, "result": "race:framed"},
+  {"why": "a word nobody knows", "S3NP": "1", "S3CAP": "teleport,forwarded", "known": false, "result": "race:forwarded"},
+  {"why": "only unknown words", "S3NP": "1", "S3CAP": "teleport", "known": false, "result": "server-too-old"},
+  {"why": "no capabilities", "S3NP": "1", "S3CAP": null, "known": false, "result": "server-too-old"},
+  {"why": "a newer server", "S3NP": "2,3", "S3CAP": "forwarded,framed", "known": false, "result": "game-too-old"},
+  {"why": "an older server", "S3NP": "0", "S3CAP": "forwarded,framed", "known": false, "result": "server-too-old"},
+  {"why": "11 is not 1", "S3NP": "11", "S3CAP": "forwarded,framed", "known": false, "result": "game-too-old"},
+  {"why": "not a number", "S3NP": "1,x", "S3CAP": "forwarded,framed", "known": false, "result": "unreadable"},
+  {"why": "an empty field", "S3NP": "", "S3CAP": "forwarded,framed", "known": false, "result": "unreadable"}
+]
+}

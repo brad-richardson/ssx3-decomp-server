@@ -23,3 +23,4 @@ jobs:
       - run: cargo test --workspace --locked
       - run: shellcheck -x -P SCRIPTDIR -e SC2119 deploy/scripts/*.sh deploy/tests/*.sh
       - run: deploy/tests/retry-instance.sh
+      - run: python3 spec/tools/fixtures.py --check

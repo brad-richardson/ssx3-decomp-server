@@ -13,6 +13,7 @@ The server side of online play for the SSX 3 decomp: lobby and matchmaking, an i
 
 - `crates/ssx3-lobby`: the lobby server. Login, the part of the buddy service the game needs, quick-match pairing, rooms with chat and challenges, and a UDP relay that carries the race link between two paired players. It also has an optional 120 Hz state-sync service, off by default, that the decomp doesn't use.
 - `crates/ssx3-lobby-proto`: the wire format the server and its tests share.
+- `spec`: the race protocol the decomp and this server are moving to, as a document with test vectors that don't depend on either. A draft. See [spec/README.md](spec/README.md).
 - `deploy`: a Dockerfile, a service unit, cloud host files and scripts for running your own copy. See [deploy/README.md](deploy/README.md).
 
 Everything is kept in memory. Names are throwaway, and the game's password field is accepted and ignored.
@@ -52,6 +53,6 @@ This repository never contains game data, disc images, or code or assets generat
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE), except that the text and the fixtures in `spec` are [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 The lobby started out in my older [ssx3-120](https://github.com/brad-richardson/ssx3-120) repo, dual-licensed `GPL-3.0-or-later OR MIT`. It's used here under the MIT option.
