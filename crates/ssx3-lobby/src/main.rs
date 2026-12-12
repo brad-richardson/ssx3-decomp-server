@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! ssx3-lobby: quick-play matchmaker plus optional UDP relay.
 //!
-//! Scope: login, buddy subset, quick-play pairing; hands each player
+//! Scope: login, buddy subset, quick-play pairing, rooms; hands each player
 //! the other's address (direct P2P), or the server relay address when
 //! `relay.mode = "always"`. The client reads the assigned relay port and
 //! role token from `+ses`.
@@ -12,6 +12,7 @@
 
 mod health;
 mod relay;
+mod rooms;
 mod state_sync;
 mod time_util;
 
@@ -670,6 +671,8 @@ struct State {
     buddies: Mutex<HashMap<String, BuddySession>>,        // user -> session
     queue: Mutex<VecDeque<String>>,                       // waiter personas, oldest first
     pairs: Mutex<HashMap<String, Pair>>,                  // session name -> pair
+    /// Rooms and who is in them. Lock order: `rooms` before `games`.
+    rooms: Mutex<rooms::Rooms>,
     /// Persona -> wall time its pair's relay task ended.
     /// Grants post-pair grace cover; pruned on every access.
     pair_ended: Mutex<HashMap<String, Instant>>,
@@ -861,6 +864,15 @@ impl Drop for GameCleanup {
                 games.remove(p);
             }
         }
+        // A task that ended without the handler's own cleanup (an abort)
+        // must not leave the player listed in a room.
+        if let Some(p) = &self.persona {
+            if !self.state.games.lock().unwrap().contains_key(p) {
+                if let Ok(mut rooms) = self.state.rooms.lock() {
+                    rooms.drop_member(p, "");
+                }
+            }
+        }
     }
 }
 
@@ -1033,6 +1045,8 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
         owner,
     };
     let mut last_active = Instant::now();
+    // A probe `~png` of ours is out and its echo has not come back.
+    let mut probe_out = false;
     let idle_probe = Duration::from_secs(state.cfg.limits.idle_probe_secs);
     let waiter_probe = Duration::from_secs(state.cfg.limits.waiter_probe_secs);
     let idle_close = Duration::from_secs(state.cfg.limits.idle_close_secs);
@@ -1076,21 +1090,36 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 // disconnect dialog. Paired sessions leave the queue at
                 // pair time, so racing pairs keep the generic cadence.
                 // Single lock only (queue), no ordering issue.
+                // The same holds for a player sitting in a room or looking
+                // at the room list: nothing is on the wire between other
+                // players' moves, and the client gives the lobby up after
+                // 60 s of silence.
                 let probe = if persona
                     .as_deref()
-                    .map(|p| state.queue.lock().unwrap().iter().any(|n| n.as_str() == p))
+                    .map(|p| {
+                        state.queue.lock().unwrap().iter().any(|n| n.as_str() == p)
+                            || state
+                                .rooms
+                                .lock()
+                                .unwrap()
+                                .members
+                                .get(p)
+                                .is_some_and(|m| m.room.is_some() || m.peek.is_some())
+                    })
                     .unwrap_or(false)
                 {
                     waiter_probe
                 } else {
                     idle_probe
                 };
-                if last_active.elapsed() >= probe
-                    && gsend(&wr, types::PNG, types::SUB_ZERO, &[], &[])
+                if last_active.elapsed() >= probe {
+                    if gsend(&wr, types::PNG, types::SUB_ZERO, &[], &[])
                         .await
                         .is_err()
-                {
-                    break;
+                    {
+                        break;
+                    }
+                    probe_out = true;
                 }
                 continue;
             }
@@ -1184,28 +1213,9 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     break;
                 }
                 let mut rooms_ok = true;
-                for (i, room) in state.cfg.rooms.iter().enumerate() {
-                    let title = format!("{}.Peak {}", room.name, room.peak);
-                    let idx = (i + 1).to_string();
-                    if gsend(
-                        &wr,
-                        types::ROM,
-                        types::SUB_ZERO,
-                        &[
-                            ("A", state.advertise_ip.as_str()),
-                            ("I", &idx),
-                            ("N", &title),
-                            ("H", "Mcomm"),
-                            ("F", "CK"),
-                            ("T", "01"),
-                            ("L", "32"),
-                            ("P", "10"),
-                        ],
-                        &[],
-                    )
-                    .await
-                    .is_err()
-                    {
+                let directory = state.rooms.lock().unwrap().directory(&state.advertise_ip);
+                for wire in directory {
+                    if gsend_wire(&wr, &wire).await.is_err() {
                         rooms_ok = false;
                         break;
                     }
@@ -1262,6 +1272,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 }
                 persona = Some(p.clone());
                 cleanup.persona = Some(p.clone());
+                state.rooms.lock().unwrap().join(&p, &peer.ip().to_string());
                 if gsend(
                     &wr,
                     types::PERS,
@@ -1292,7 +1303,18 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     break;
                 };
                 if selected != p && requested_name.as_deref() != Some(selected) {
-                    break;
+                    // Is another player online: echo when they are, the
+                    // unknown-user error when not.
+                    let selected = rooms::unquote(selected);
+                    let there = state.rooms.lock().unwrap().members.contains_key(selected);
+                    let sub = if there { types::SUB_ZERO } else { *b"uusr" };
+                    if gsend(&wr, types::ONLN, sub, &[("PERS", selected)], &[])
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
                 }
                 if gsend(&wr, types::ONLN, types::SUB_ZERO, &[("PERS", p)], &[])
                     .await
@@ -1433,18 +1455,82 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             "rank" => {
                 let _ = gsend(&wr, types::RANK, types::SUB_ZERO, &[], &[]).await;
             }
+            // The game echoes every `~png` it gets, so the echo of our own
+            // probe is not answered (answering it never ends); a `~png`
+            // the client started is.
             "~png" => {
-                let _ = gsend(&wr, types::PNG, types::SUB_ZERO, &[], &[]).await;
+                if !std::mem::take(&mut probe_out) {
+                    let _ = gsend(&wr, types::PNG, types::SUB_ZERO, &[], &[]).await;
+                }
             }
-            // `chal PERS=*` (clear my challenge) is echoed
-            // back, as MComm's ChalMessageIn does (PERS=* -> Broadcast).
+            // `chal PERS=*` withdraws; `chal PERS=<name> HOST=<1|0>` stands
+            // until the named player challenges back with the other HOST
+            // value, then the two are paired like a quick match. The reply
+            // echoes the request and adds the `MODE` the client acts on:
+            // `chal` (standing: the client now tells the other player to
+            // lock in), `play` (both are in) or `idle` (withdrawn).
             "chal" => {
-                let pairs: Vec<(&str, &str)> = msg
+                let Some(me) = persona.clone() else {
+                    break;
+                };
+                let opponent = rooms::unquote(msg.get("PERS").unwrap_or("")).to_string();
+                let host = msg.get("HOST") == Some("1");
+                let start = state.rooms.lock().unwrap().challenge(&me, &opponent, host);
+                let mode = match (&start, opponent.as_str()) {
+                    (Some(_), _) => "play",
+                    (None, "*") | (None, "") => "idle",
+                    (None, _) => "chal",
+                };
+                let mut pairs: Vec<(&str, &str)> = msg
                     .pairs
                     .iter()
+                    .filter(|(k, _)| k != "MODE")
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                let _ = gsend(&wr, types::CHAL, types::SUB_ZERO, &pairs, &[]).await;
+                pairs.push(("MODE", mode));
+                if gsend(&wr, types::CHAL, types::SUB_ZERO, &pairs, &[])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some((host, guest)) = start {
+                    pair_players(&state, Some((host, guest))).await;
+                }
+            }
+            "peek" | "move" | "room" | "mesg" | "user" => {
+                let Some(me) = persona.clone() else {
+                    break;
+                };
+                let name = rooms::unquote(msg.get("NAME").unwrap_or("")).to_string();
+                let pass = rooms::unquote(msg.get("PASS").unwrap_or("")).to_string();
+                let addr = state.advertise_ip.clone();
+                let result = {
+                    let mut r = state.rooms.lock().unwrap();
+                    match t.as_str() {
+                        "peek" => Ok(r.peek(&me, &name)),
+                        "move" => r.enter(&me, &name, &pass, &addr),
+                        "room" => r.create(&me, &name, &pass, &addr),
+                        "mesg" => Ok(r.message(
+                            &me,
+                            rooms::unquote(msg.get("PRIV").unwrap_or("")),
+                            rooms::unquote(msg.get("TEXT").unwrap_or("")),
+                            msg.get("ATTR").unwrap_or(""),
+                        )),
+                        _ => {
+                            let who = rooms::unquote(msg.get("PERS").unwrap_or(""));
+                            r.user(who).map(|w| vec![(me.clone(), w)]).ok_or(*b"uusr")
+                        }
+                    }
+                };
+                match result {
+                    Ok(out) => rooms::deliver(&state, out).await,
+                    Err(code) => {
+                        if gsend_wire(&wr, &rooms::refusal(&msg, code)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
             _ => {
                 warn!("game unknown type; ignoring");
@@ -1458,7 +1544,16 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             }
         }
     }
-    // Disconnect cleanup: drop waiter entry and persona session.
+    // Disconnect cleanup: out of the rooms (the others are told), then
+    // drop waiter entry and persona session.
+    if let Some(p) = &persona {
+        let out = state
+            .rooms
+            .lock()
+            .unwrap()
+            .drop_member(p, &state.advertise_ip);
+        rooms::deliver(&state, out).await;
+    }
     if let Some(p) = persona {
         let mut queue = state.queue.lock().unwrap();
         let mut games = state.games.lock().unwrap();
@@ -1646,11 +1741,33 @@ async fn handle_buddy(state: Arc<State>, mut stream: TcpStream, peer: SocketAddr
 /// Called after every quik; holds no lock across .await except via
 /// the relay spawn (which takes its own state clone).
 async fn try_pair(state: &Arc<State>) {
+    pair_players(state, None).await;
+}
+
+/// Pair two players and push `+ses` to both: the first eligible two of
+/// the quick-match queue, or `chosen` (host first) for a challenge agreed
+/// in a room.
+async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
     // One lock order for queue and sessions everywhere. Reserve both
     // sessions and a *bound* UDP socket before exposing a pair to peers.
     let (pair, relay_socket, peers) = {
         let mut q = state.queue.lock().unwrap();
         let mut games = state.games.lock().unwrap();
+        if let Some((host, guest)) = &chosen {
+            // A challenge: both must be logged in and free, and neither
+            // stays in the quick-match queue.
+            let free = |n: &String| games.get(n).is_some_and(|g| g.session.is_none());
+            if !free(host)
+                || !free(guest)
+                || state.pairs.lock().unwrap().len() >= state.cfg.limits.max_pairs
+            {
+                warn!("challenge pair not eligible");
+                return;
+            }
+            q.retain(|n| n != host && n != guest);
+            q.push_front(guest.clone());
+            q.push_front(host.clone());
+        }
         if q.len() < 2 {
             return;
         }
@@ -1674,13 +1791,17 @@ async fn try_pair(state: &Arc<State>) {
             .values()
             .map(|p| (p.a_ip, p.b_ip))
             .collect();
-        let (pick, dead) = pick_pair(
-            &views,
-            &pair_ips,
-            state.cfg.limits.max_pairs,
-            state.egress_capped(),
-            state.cfg.limits.max_pairs_per_ip,
-        );
+        let (pick, dead) = if chosen.is_some() {
+            (chosen.clone(), Vec::new())
+        } else {
+            pick_pair(
+                &views,
+                &pair_ips,
+                state.cfg.limits.max_pairs,
+                state.egress_capped(),
+                state.cfg.limits.max_pairs_per_ip,
+            )
+        };
         for name in &dead {
             if let Some(i) = q.iter().position(|n| n == name) {
                 q.remove(i);
@@ -1702,8 +1823,10 @@ async fn try_pair(state: &Arc<State>) {
         let relay_mode = state.cfg.relay.mode.as_str();
         let (relay_port, relay_socket, relay_tokens) = if relay_mode == "always" {
             let Some(port) = state.relay_ports.lock().unwrap().pop() else {
-                q.push_front(b_name);
-                q.push_front(a_name);
+                if chosen.is_none() {
+                    q.push_front(b_name);
+                    q.push_front(a_name);
+                }
                 warn!("relay pool exhausted; pair remains queued");
                 return;
             };
@@ -1712,24 +1835,30 @@ async fn try_pair(state: &Arc<State>) {
                 Ok(sock) => sock,
                 Err(_err) => {
                     state.relay_ports.lock().unwrap().push(port);
-                    q.push_front(b_name);
-                    q.push_front(a_name);
+                    if chosen.is_none() {
+                        q.push_front(b_name);
+                        q.push_front(a_name);
+                    }
                     warn!(port, "relay bind failed; pair remains queued");
                     return;
                 }
             };
             if sock.set_nonblocking(true).is_err() {
                 state.relay_ports.lock().unwrap().push(port);
-                q.push_front(b_name);
-                q.push_front(a_name);
+                if chosen.is_none() {
+                    q.push_front(b_name);
+                    q.push_front(a_name);
+                }
                 return;
             }
             let sock = match tokio::net::UdpSocket::from_std(sock) {
                 Ok(sock) => sock,
                 Err(_err) => {
                     state.relay_ports.lock().unwrap().push(port);
-                    q.push_front(b_name);
-                    q.push_front(a_name);
+                    if chosen.is_none() {
+                        q.push_front(b_name);
+                        q.push_front(a_name);
+                    }
                     warn!(port, "relay socket conversion failed; pair remains queued");
                     return;
                 }
@@ -1807,8 +1936,16 @@ async fn try_pair(state: &Arc<State>) {
         state.cfg.session.quick_track,
         rand::random(),
     );
-    info!(session = %name, track, "pairing course");
-    let track = track.to_string();
+    // A challenge carries its own event: the two clients agreed on it in
+    // the challenge text, and the game keeps that choice when `P1` is
+    // empty. Only a quick match gets a course from here.
+    let track = if chosen.is_some() {
+        info!(session = %name, "pairing challenge");
+        String::new()
+    } else {
+        info!(session = %name, track, "pairing course");
+        track.to_string()
+    };
     let mode = state.cfg.session.quick_mode.to_string();
     for (who, addr, from) in [(a_name, a_addr, a_from), (b_name, b_addr, b_from)] {
         let body = ses_pairs_for(&pair, &who, &addr, &from, &track, &mode);
@@ -2157,10 +2294,16 @@ fn build_state(cfg: Config, ports: Vec<u16>, server_key: String) -> Arc<State> {
     let buddy_port = cfg.ports.buddy;
     let egress_bucket =
         relay::TokenBucket::new(cfg.relay.global_bytes_per_sec, cfg.relay.global_burst_bytes);
+    let room_names: Vec<String> = cfg
+        .rooms
+        .iter()
+        .map(|room| format!("{}.Peak {}", room.name, room.peak))
+        .collect();
     Arc::new(State {
         advertise_ip: cfg.lobby.advertise_ip.clone(),
         server_key,
         cfg,
+        rooms: Mutex::new(rooms::Rooms::new(&room_names)),
         names: Mutex::new(HashMap::new()),
         games: Mutex::new(HashMap::new()),
         buddies: Mutex::new(HashMap::new()),

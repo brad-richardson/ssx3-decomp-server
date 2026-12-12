@@ -11,7 +11,7 @@ The server side of online play for the SSX 3 decomp: lobby and matchmaking, an i
 
 ## What's here
 
-- `crates/ssx3-lobby`: the lobby server. Login, the part of the buddy service the game needs, quick-match pairing, and a UDP relay that carries the race link between two paired players. It also has an optional 120 Hz state-sync service, off by default, that the decomp doesn't use.
+- `crates/ssx3-lobby`: the lobby server. Login, the part of the buddy service the game needs, quick-match pairing, rooms with chat and challenges, and a UDP relay that carries the race link between two paired players. It also has an optional 120 Hz state-sync service, off by default, that the decomp doesn't use.
 - `crates/ssx3-lobby-proto`: the wire format the server and its tests share.
 
 Everything is kept in memory. Names are throwaway, and the game's password field is accepted and ignored.

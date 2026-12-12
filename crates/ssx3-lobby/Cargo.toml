@@ -1,6 +1,6 @@
 [package]
 name = "ssx3-lobby"
-description = "A lobby server for SSX 3's online mode: login, the buddy subset, quick-match pairing and a UDP relay for the race link."
+description = "A lobby server for SSX 3's online mode: login, the buddy subset, quick-match pairing, rooms and a UDP relay for the race link."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
