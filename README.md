@@ -20,6 +20,20 @@ Everything is kept in memory. Names are throwaway, and the game's password field
 
 The relay forwards the game's own packets as they come. The 120 Hz input tick isn't here yet.
 
+## Race while waiting (experimental)
+
+The game connection's `quik KIND=DeathRace` response now includes `P1`, the
+course reserved for that search. A client starting a local CPU race sends
+`quik KIND=DeathRace RIDE=1` on the same connection; its existing `QMFP` choice
+continues to apply. The connection must stay open during the CPU race.
+
+If either eligible waiter is riding, the lobby sends `+fnd ID=<id> TILL=20`
+to both instead of starting a session. Each client answers with
+`aifl ID=<id> ACTION=accept` or `ACTION=keep`. Both must accept before the
+ordinary `+ses` is sent. A decline or 20 seconds of silence sends `+kep` and
+keeps both searches queued. The same pair is not offered again until one
+starts a fresh search. `quik KIND=*` cancels the search and any held offer.
+
 ## Running it locally
 
 ```sh
