@@ -1272,7 +1272,8 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 }
                 persona = Some(p.clone());
                 cleanup.persona = Some(p.clone());
-                state.rooms.lock().unwrap().join(&p, &peer.ip().to_string());
+                let shown = state.shown_addr(peer.ip());
+                state.rooms.lock().unwrap().join(&p, &shown);
                 if gsend(
                     &wr,
                     types::PERS,
@@ -1893,17 +1894,8 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
     let name = pair.name.clone();
     let a_name = pair.a.clone();
     let b_name = pair.b.clone();
-    let (a_addr, a_from, b_addr, b_from) = if pair.relay_port.is_some() {
-        let s = state.advertise_ip.clone();
-        (s.clone(), s.clone(), s.clone(), s)
-    } else {
-        (
-            peers[1].ip().to_string(),
-            peers[1].ip().to_string(),
-            peers[0].ip().to_string(),
-            peers[0].ip().to_string(),
-        )
-    };
+    let a_addr = state.shown_addr(peers[1].ip());
+    let b_addr = state.shown_addr(peers[0].ip());
     info!(relay = pair.relay_port.is_some(), "paired");
     state
         .pairs
@@ -1947,8 +1939,8 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
         track.to_string()
     };
     let mode = state.cfg.session.quick_mode.to_string();
-    for (who, addr, from) in [(a_name, a_addr, a_from), (b_name, b_addr, b_from)] {
-        let body = ses_pairs_for(&pair, &who, &addr, &from, &track, &mode);
+    for (who, addr) in [(a_name, a_addr), (b_name, b_addr)] {
+        let body = ses_pairs_for(&pair, &who, &addr, &track, &mode);
         let refs: Vec<(&str, &str)> = body.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let wire = ssx3_lobby_proto::encode(types::SES, types::SUB_ZERO, &refs, &[]);
         let writer = state
@@ -1969,12 +1961,11 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
 }
 
 /// Build one side's +ses body. SELF/OPPO mirrored per recipient;
-/// ADDR/FROM are this side's *destination* (peer's IP, or the relay).
+/// ADDR/FROM are this side's *destination* (`State::shown_addr`).
 fn ses_pairs_for(
     pair: &Pair,
     me: &str,
     addr: &str,
-    from: &str,
     track: &str,
     mode: &str,
 ) -> Vec<(String, String)> {
@@ -1994,7 +1985,7 @@ fn ses_pairs_for(
         ("P4".to_string(), "0".to_string()),
         ("AUTH".to_string(), "1".to_string()),
         ("ADDR".to_string(), addr.to_string()),
-        ("FROM".to_string(), from.to_string()),
+        ("FROM".to_string(), addr.to_string()),
         ("SEED".to_string(), pair.seed.to_string()),
         ("WHEN".to_string(), pair.when.clone()),
     ];
@@ -2224,6 +2215,16 @@ fn pick_pair(
 }
 
 impl State {
+    /// The address other players are given for the player at `peer`. Players
+    /// only learn each other's real address when they have to dial it, in the
+    /// direct modes; otherwise this is the server's own address.
+    fn shown_addr(&self, peer: IpAddr) -> String {
+        match self.cfg.relay.mode.as_str() {
+            "off" | "fallback" => peer.to_string(),
+            _ => self.advertise_ip.clone(),
+        }
+    }
+
     /// Monthly egress gate: cumulative forwarded bytes past the
     /// configured cap. 0 disables the gate (accounting only).
     fn egress_capped(&self) -> bool {
@@ -2402,6 +2403,8 @@ mod tests {
     struct Script {
         stream: TcpStream,
         buf: Vec<u8>,
+        /// Everything received so far, as text.
+        log: String,
     }
 
     impl Script {
@@ -2412,6 +2415,7 @@ mod tests {
             Self {
                 stream,
                 buf: Vec::new(),
+                log: String::new(),
             }
         }
 
@@ -2429,6 +2433,7 @@ mod tests {
                     if self.buf.len() >= size {
                         let wire = self.buf[..size].to_vec();
                         self.buf.drain(..size);
+                        self.log.push_str(&String::from_utf8_lossy(&wire));
                         let (m, _) = ssx3_lobby_proto::decode_one(&wire).unwrap();
                         return m;
                     }
@@ -2440,6 +2445,16 @@ mod tests {
                     .expect("read failed");
                 assert!(n > 0, "server closed connection mid-script");
                 self.buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        /// Read up to and including the next message of this type.
+        async fn until(&mut self, typ: &str) -> Message {
+            loop {
+                let m = self.recv().await;
+                if m.type_str() == Some(typ) {
+                    return m;
+                }
             }
         }
 
@@ -3790,5 +3805,156 @@ mod tests {
         // ...and A is still queued, never paired, never closed.
         assert!(state.queue.lock().unwrap().contains(&"lone-a".to_string()));
         assert!(state.pairs.lock().unwrap().is_empty());
+    }
+
+    const SERVER_IP: &str = "203.0.113.5";
+    const PLAYERS: [(&str, &str); 4] = [
+        ("ann", "192.0.2.11"),
+        ("bob", "198.51.100.22"),
+        ("cat", "192.0.2.33"),
+        ("dan", "198.51.100.44"),
+    ];
+
+    /// Log in as a player whose connections come from `ip`.
+    async fn login_from(state: &Arc<State>, name: &str, ip: &str) -> (Script, Script) {
+        let peer = SocketAddr::new(ip.parse().unwrap(), 50000);
+        let lobby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let game = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let buddy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = |l: &TcpListener| l.local_addr().unwrap().port();
+        let (lp, gp, bp) = (port(&lobby), port(&game), port(&buddy));
+        *state.game_port.lock().unwrap() = gp;
+        *state.buddy_port.lock().unwrap() = bp;
+        let st = state.clone();
+        tokio::spawn(async move {
+            let (stream, _) = lobby.accept().await.unwrap();
+            handle_lobby(st.clone(), stream, peer).await;
+            let (stream, _) = game.accept().await.unwrap();
+            tokio::spawn(handle_game(st.clone(), stream, peer));
+            let (stream, _) = buddy.accept().await.unwrap();
+            handle_buddy(st, stream, peer).await;
+        });
+        login(state, lp, gp, bp, name).await
+    }
+
+    /// Take four players, each from an address of their own, through every
+    /// message that tells one player about another. Returns what each was
+    /// sent, in the order of `PLAYERS`.
+    async fn sent_to_each_player(relay_mode: &str) -> Vec<String> {
+        let (mut cfg, _) = test_cfg(relay_mode);
+        cfg.lobby.advertise_ip = SERVER_IP.into();
+        let ports = vec![free_udp_port().await, free_udp_port().await];
+        let state = build_state(cfg, ports, "testkey".into());
+        let mut players = Vec::new();
+        for (name, ip) in PLAYERS {
+            players.push(login_from(&state, name, ip).await);
+        }
+        let [(ann, _), (bob, _), (cat, _), (dan, _)] = &mut players[..] else {
+            unreachable!()
+        };
+
+        // A room of ann's: bob looks at it, looks her up and goes in.
+        let room = [("NAME", "Beginner.Mine")];
+        ann.send(rooms::ROOM, &room).await;
+        ann.until("room").await;
+        ann.send(rooms::MOVE, &room).await;
+        ann.until("move").await;
+        bob.send(rooms::PEEK, &room).await;
+        bob.until("+usr").await;
+        bob.send(types::ONLN, &[("PERS", "ann")]).await;
+        bob.until("onln").await;
+        bob.send(rooms::USER, &[("PERS", "ann")]).await;
+        bob.until("user").await;
+        bob.send(rooms::MOVE, &room).await;
+        bob.until("move").await;
+        ann.until("+usr").await; // herself
+        ann.until("+usr").await; // bob
+        ann.send(rooms::USER, &[("PERS", "bob")]).await;
+        ann.until("user").await;
+
+        // Chat, a private message, and a challenge that starts a race.
+        ann.send(rooms::MESG, &[("TEXT", "hi")]).await;
+        bob.until("+msg").await;
+        bob.send(rooms::MESG, &[("TEXT", "hi"), ("PRIV", "ann")])
+            .await;
+        ann.until("+msg").await;
+        ann.send(types::CHAL, &[("PERS", "bob"), ("HOST", "1")])
+            .await;
+        ann.until("chal").await;
+        bob.send(types::CHAL, &[("PERS", "ann"), ("HOST", "0")])
+            .await;
+        bob.until("+ses").await;
+        ann.until("+ses").await;
+
+        // A quick match.
+        cat.send(types::QUIK, &[("KIND", "DeathRace")]).await;
+        cat.until("quik").await;
+        dan.send(types::QUIK, &[("KIND", "DeathRace")]).await;
+        dan.until("+ses").await;
+        cat.until("+ses").await;
+
+        // bob leaves the room, then ann does.
+        bob.send(rooms::MOVE, &[("NAME", "")]).await;
+        bob.until("+who").await;
+        ann.until("+usr").await;
+        ann.send(rooms::MOVE, &[("NAME", "")]).await;
+        ann.until("+who").await;
+
+        // The buddy service again, now that everyone is in a race, and
+        // whatever is still on its way.
+        let mut sent = Vec::new();
+        for (mut game, mut buddy) in players {
+            buddy.send(types::PSET, &[("SHOW", "AWAY")]).await;
+            buddy.until("PSET").await;
+            buddy.send(types::RGET, &[("LIST", "B"), ("ID", "2")]).await;
+            buddy.until("RGET").await;
+            game.send(types::RANK, &[]).await;
+            game.until("rank").await;
+            sent.push(game.log + &buddy.log);
+        }
+        sent
+    }
+
+    /// The messages about another player, as `viewer` must have got them.
+    fn assert_shown(sent: &str, viewer: &str, other: &str, addr: &str) {
+        for part in [
+            format!("N={other}\nA={addr}\n"),
+            format!("PERS={other}\nSTAT=\nRANK=0\nADDR={addr}\n"),
+            format!("ADDR={addr}\nFROM={addr}\n"),
+        ] {
+            assert!(sent.contains(&part), "{viewer} was not sent {part:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_mode_never_shows_a_player_anothers_address() {
+        let sent = sent_to_each_player("always").await;
+        assert_shown(&sent[0], "ann", "bob", SERVER_IP);
+        assert_shown(&sent[1], "bob", "ann", SERVER_IP);
+        for (text, (viewer, own)) in sent.iter().zip(PLAYERS) {
+            assert!(text.contains(&format!("ADDR={SERVER_IP}\nFROM={SERVER_IP}\n")));
+            for (other, ip) in PLAYERS {
+                assert!(
+                    ip == own || !text.contains(ip),
+                    "{viewer} was sent the address of {other}"
+                );
+            }
+            // The address every client reports for itself: only its own
+            // `addr` request is echoed.
+            assert_eq!(text.matches("127.0.0.1").count(), 1, "{viewer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_modes_show_the_address_to_dial() {
+        for mode in ["off", "fallback"] {
+            let sent = sent_to_each_player(mode).await;
+            let ip = |i: usize| PLAYERS[i].1;
+            assert_shown(&sent[0], "ann", "bob", ip(1));
+            assert_shown(&sent[1], "bob", "ann", ip(0));
+            let dialled = |i: usize| format!("ADDR={0}\nFROM={0}\n", ip(i));
+            assert!(sent[2].contains(&dialled(3)));
+            assert!(sent[3].contains(&dialled(2)));
+        }
     }
 }
