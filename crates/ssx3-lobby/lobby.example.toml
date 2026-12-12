@@ -63,8 +63,10 @@ mode = "open"
 # forwarded per pair. Robust for two clients behind the same public IP
 # (pair-lock is on the full endpoint, not the IP) and for client
 # isolation (clients only ever make outbound connections).
-# "off" (opt-in): +ses names the peer (direct P2P).
-# "fallback": direct +ses plus a health event per pair (stub:
+# "off" (opt-in): +ses names the peer (direct P2P). Players can then see
+# each other's IP address, in rooms as well as in races; with "always"
+# they only ever see the server's.
+# "fallback": direct as with "off", plus a health event per pair (stub:
 # NAT-failure detection needs a client-visible signal that does not
 # exist on the wire).
 mode = "always"

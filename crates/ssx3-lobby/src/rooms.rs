@@ -18,6 +18,10 @@
 //! | `+who` | `N` me, `F`, `RI` room id, `RT` its players, `R` its name, `RF` |
 //! | `+usr` | `I` id, `N` name, `A`, `P` ping, `F`, `S` stats, `R` room id, `X`; no `N`: player gone |
 //! | `+msg` | `F` (`P` private, `B` broadcast), `N` sender, `T` text |
+//!
+//! The game pings the `A` of a `+usr`. It reads the `ADDR` of a `user`
+//! reply as a number and takes the player to be online when that is above
+//! zero, so it can't be empty or `0.0.0.0`.
 
 use crate::{gsend_wire, State};
 use ssx3_lobby_proto::Message;
@@ -51,7 +55,8 @@ pub(crate) struct Room {
 
 pub(crate) struct Member {
     pub uid: u32,
-    pub ip: String,
+    /// The address other players are given (`State::shown_addr`).
+    pub addr: String,
     pub room: Option<u32>,
     /// The room this player is looking at from the room list.
     pub peek: Option<u32>,
@@ -113,14 +118,14 @@ impl Rooms {
         }
     }
 
-    pub(crate) fn join(&mut self, persona: &str, ip: &str) {
+    pub(crate) fn join(&mut self, persona: &str, addr: &str) {
         let uid = self.next_uid;
         self.next_uid += 1;
         self.members.insert(
             persona.to_string(),
             Member {
                 uid,
-                ip: ip.to_string(),
+                addr: addr.to_string(),
                 room: None,
                 peek: None,
                 chal: None,
@@ -165,7 +170,7 @@ impl Rooms {
             &[
                 ("I", m.uid.to_string()),
                 ("N", persona.to_string()),
-                ("A", m.ip.clone()),
+                ("A", m.addr.clone()),
                 ("P", "10".to_string()),
                 ("F", if persona == viewer { "U" } else { "" }.to_string()),
                 ("S", String::new()),
@@ -486,7 +491,7 @@ impl Rooms {
                 ("PERS", persona.to_string()),
                 ("STAT", String::new()),
                 ("RANK", "0".to_string()),
-                ("ADDR", m.ip.clone()),
+                ("ADDR", m.addr.clone()),
                 ("ROOM", quote(room.map(|r| r.name.as_str()).unwrap_or(""))),
             ],
         ))
