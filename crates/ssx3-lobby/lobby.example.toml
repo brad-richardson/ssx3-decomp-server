@@ -75,6 +75,9 @@ mode = "always"
 # to their own relay socket.
 port_start = 3658
 port_end = 4657
+# Added to the port +ses names, for when players reach the relay through
+# something in front of it: port forwarding, or the proxy in ssx3-netbench.
+# advertise_offset = 1000
 idle_timeout_secs = 120
 # Per-pair packet token buckets (rate/s sustained + burst). A stock-60
 # race needs ~40 pps per pair; these allow headroom plus the opening

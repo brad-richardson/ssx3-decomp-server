@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ssx3-lobby", "crates/ssx3-lobby-proto"]
+members = ["crates/ssx3-lobby", "crates/ssx3-lobby-proto", "crates/ssx3-netbench"]
 resolver = "2"
 
 [workspace.package]
