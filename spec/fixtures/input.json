@@ -1,0 +1,30 @@
+{
+"version": 1,
+"ticks_per_sample": 3,
+"limit": 30,
+"steps": [
+  {"why": "the first samples", "first_tick": 0, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 6},
+  {"why": "the same packet again", "first_tick": 0, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 6},
+  {"why": "one sample repeated, one new", "first_tick": 3, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 9},
+  {"why": "an old part that overlaps and nothing new", "first_tick": 3, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 9},
+  {"why": "after a gap", "first_tick": 12, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 9},
+  {"why": "inside a sample", "first_tick": 10, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "unaligned", "next": 9},
+  {"why": "another value for a tick that is here", "first_tick": 6, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "conflict", "next": 9},
+  {"why": "the right value for it, with more", "first_tick": 6, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 12},
+  {"why": "up to the limit", "first_tick": 12, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 30},
+  {"why": "past the limit", "first_tick": 30, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "too-far-ahead", "next": 30},
+  {"why": "past the limit, with a part before it", "first_tick": 27, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "too-far-ahead", "next": 30}
+],
+"settled": [
+  {"why": "a new track", "first_tick": 0, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 12},
+  {"why": "everyone has the first 6 ticks", "forget": 6, "next": 12},
+  {"why": "settled ticks aren't compared, the ones after them are new", "first_tick": 0, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 15},
+  {"why": "a kept tick still is", "first_tick": 3, "samples": [[0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "conflict", "next": 15},
+  {"why": "the frames up to 21 were closed without it", "skip": 21, "next": 21},
+  {"why": "a late release, with the next sample in time", "first_tick": 15, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 24},
+  {"why": "only late samples", "first_tick": 15, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "nothing", "next": 24},
+  {"why": "two in time", "first_tick": 21, "samples": [[255, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 27},
+  {"why": "the frame for 21 was closed with the sample", "skip": 24, "next": 27},
+  {"why": "so that one is settled too", "first_tick": 21, "samples": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "result": "new", "next": 30}
+]
+}
