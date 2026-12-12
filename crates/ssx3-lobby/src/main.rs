@@ -19,7 +19,7 @@ mod time_util;
 use rand::RngCore;
 use serde::Deserialize;
 use ssx3_lobby_proto::{types, Message};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -632,6 +632,10 @@ struct GameSession {
     /// The Ranked Game choice sent with the waiter's latest search (see
     /// `qmfp_ranked`). Only waiters with the same choice are paired.
     ranked: bool,
+    /// The local CPU race is running while this search remains queued.
+    racing: bool,
+    /// A quick match keeps its course from queue entry through acceptance.
+    quick_track: Option<u32>,
     session: Option<String>,
     last_active: Instant,
     writer: GameWriter,
@@ -665,6 +669,21 @@ struct Pair {
     b_ip: IpAddr,
 }
 
+/// An offer holds two waiters until both answer or the 20 second limit ends.
+struct RaceOffer {
+    a: String,
+    b: String,
+    a_accept: bool,
+    b_accept: bool,
+    deadline: Instant,
+}
+
+impl RaceOffer {
+    fn contains(&self, name: &str) -> bool {
+        self.a == name || self.b == name
+    }
+}
+
 struct State {
     cfg: Config,
     server_key: String,
@@ -673,6 +692,8 @@ struct State {
     games: Mutex<HashMap<String, GameSession>>,           // persona -> session
     buddies: Mutex<HashMap<String, BuddySession>>,        // user -> session
     queue: Mutex<VecDeque<String>>,                       // waiter personas, oldest first
+    offers: Mutex<HashMap<String, RaceOffer>>,            // offer id -> held pair
+    declined: Mutex<HashSet<(String, String)>>,           // declined pairs until a new search
     pairs: Mutex<HashMap<String, Pair>>,                  // session name -> pair
     /// Rooms and who is in them. Lock order: `rooms` before `games`.
     rooms: Mutex<rooms::Rooms>,
@@ -1079,7 +1100,10 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     // live races. Skip the reap while covered.
                     if persona
                         .as_deref()
-                        .map(|p| state.pair_cover(p))
+                        .map(|p| {
+                            state.pair_cover(p)
+                                || state.games.lock().unwrap().get(p).is_some_and(|g| g.racing)
+                        })
                         .unwrap_or(false)
                     {
                         continue;
@@ -1267,6 +1291,8 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             login_stamp: stamp.clone(),
                             waiter_since: None,
                             ranked: true,
+                            racing: false,
+                            quick_track: None,
                             session: None,
                             last_active: Instant::now(),
                             writer: wr.clone(),
@@ -1407,10 +1433,25 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                                 warn!("quik queue per-IP full; echo-only");
                             } else {
                                 q.push_back(me.clone());
+                                state
+                                    .declined
+                                    .lock()
+                                    .unwrap()
+                                    .retain(|(a, b)| a != &me && b != &me);
                                 if let Some(g) = games.get_mut(&me) {
                                     g.waiter_since = Some(Instant::now());
                                     g.ranked = qmfp_ranked(msg.get("QMFP"));
+                                    g.quick_track = Some(pick_track(
+                                        &state.cfg.session.quick_tracks,
+                                        state.cfg.session.quick_track,
+                                        rand::random(),
+                                    ));
+                                    g.racing = msg.get("RIDE") == Some("1");
                                 }
+                            }
+                        } else if kind == "DeathRace" && q.contains(&me) {
+                            if let Some(g) = games.get_mut(&me) {
+                                g.racing |= msg.get("RIDE") == Some("1");
                             }
                         } else if kind == "*" {
                             // KIND=* is the client giving up
@@ -1419,8 +1460,16 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             // pushed a +ses it rejects (chal PERS=*) while
                             // the peer waited on a link that never came.
                             q.retain(|n| n != &me);
+                            state.offers.lock().unwrap().retain(|_, o| !o.contains(&me));
+                            state
+                                .declined
+                                .lock()
+                                .unwrap()
+                                .retain(|(a, b)| a != &me && b != &me);
                             if let Some(g) = games.get_mut(&me) {
                                 g.waiter_since = None;
+                                g.racing = false;
+                                g.quick_track = None;
                             }
                         }
                         if kind == "*" {
@@ -1448,6 +1497,15 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 if full {
                     echo.push(("FULL".to_string(), "1".to_string()));
                 }
+                if let Some(track) = state
+                    .games
+                    .lock()
+                    .unwrap()
+                    .get(&me)
+                    .and_then(|g| g.quick_track)
+                {
+                    echo.push(("P1".to_string(), track.to_string()));
+                }
                 let refs: Vec<(&str, &str)> =
                     echo.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 let wire = ssx3_lobby_proto::encode(types::QUIK, types::SUB_ZERO, &refs, &[]);
@@ -1457,6 +1515,12 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                 if pair_after_echo {
                     try_pair(&state).await;
                 }
+            }
+            "aifl" => {
+                let Some(me) = persona.as_deref() else { break };
+                let id = msg.get("ID").unwrap_or("");
+                let accept = msg.get("ACTION") == Some("accept");
+                answer_offer(&state, me, id, accept).await;
             }
             "rank" => {
                 let _ = gsend(&wr, types::RANK, types::SUB_ZERO, &[], &[]).await;
@@ -1501,7 +1565,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     break;
                 }
                 if let Some((host, guest)) = start {
-                    pair_players(&state, Some((host, guest))).await;
+                    pair_players(&state, Some((host, guest)), true).await;
                 }
             }
             "peek" | "move" | "room" | "mesg" | "user" => {
@@ -1566,6 +1630,12 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
         if games.get(&p).map(|g| g.owner) == Some(owner) {
             queue.retain(|n| n != &p);
             games.remove(&p);
+            state.offers.lock().unwrap().retain(|_, o| !o.contains(&p));
+            state
+                .declined
+                .lock()
+                .unwrap()
+                .retain(|(a, b)| a != &p && b != &p);
             info!("game disconnect cleanup");
         }
     }
@@ -1747,13 +1817,163 @@ async fn handle_buddy(state: Arc<State>, mut stream: TcpStream, peer: SocketAddr
 /// Called after every quik; holds no lock across .await except via
 /// the relay spawn (which takes its own state clone).
 async fn try_pair(state: &Arc<State>) {
-    pair_players(state, None).await;
+    offer_or_pair(state).await;
+}
+
+fn pair_key(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.into(), b.into())
+    } else {
+        (b.into(), a.into())
+    }
+}
+
+/// A quick match normally pairs immediately. If either waiter is riding a
+/// local CPU race, both receive the same offer and stay in the queue.
+async fn offer_or_pair(state: &Arc<State>) {
+    let proposal = {
+        let mut q = state.queue.lock().unwrap();
+        let games = state.games.lock().unwrap();
+        // A stale waiter must leave the queue even when no eligible pair is
+        // found below. The earlier pairing path pruned these on every quik.
+        q.retain(|name| games.get(name).is_some_and(|g| g.session.is_none()));
+        let pair_ips: Vec<_> = state
+            .pairs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| (p.a_ip, p.b_ip))
+            .collect();
+        let mut offers = state.offers.lock().unwrap();
+        let blocked = state.declined.lock().unwrap();
+        let held: HashSet<&str> = offers
+            .values()
+            .flat_map(|o| [o.a.as_str(), o.b.as_str()])
+            .collect();
+        let views: Vec<_> = q
+            .iter()
+            .filter(|n| !held.contains(n.as_str()))
+            .map(|n| {
+                let g = games.get(n);
+                (
+                    n.clone(),
+                    g.filter(|g| g.session.is_none()).map(|g| g.peer.ip()),
+                    g.is_none_or(|g| g.ranked),
+                )
+            })
+            .collect();
+        let (pick, _) = pick_pair_filtered(
+            &views,
+            &pair_ips,
+            state.cfg.limits.max_pairs,
+            state.egress_capped(),
+            state.cfg.limits.max_pairs_per_ip,
+            &blocked,
+        );
+        let Some((a, b)) = pick else { return };
+        let riding =
+            games.get(&a).is_some_and(|g| g.racing) || games.get(&b).is_some_and(|g| g.racing);
+        if !riding {
+            None
+        } else {
+            let id = new_hex(24);
+            let writers = [
+                games.get(&a).unwrap().writer.clone(),
+                games.get(&b).unwrap().writer.clone(),
+            ];
+            offers.insert(
+                id.clone(),
+                RaceOffer {
+                    a,
+                    b,
+                    a_accept: false,
+                    b_accept: false,
+                    deadline: Instant::now() + Duration::from_secs(20),
+                },
+            );
+            Some((id, writers))
+        }
+    };
+    if let Some((id, writers)) = proposal {
+        for writer in writers {
+            let _ = gsend(
+                &writer,
+                *b"+fnd",
+                types::SUB_ZERO,
+                &[("ID", &id), ("TILL", "20")],
+                &[],
+            )
+            .await;
+        }
+        let state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            expire_offer(&state, &id).await;
+        });
+    } else {
+        pair_players(state, None, false).await;
+    }
+}
+
+/// End one unanswered offer. Its waiters remain queued; the same two are
+/// suppressed until either leaves and starts a fresh search.
+async fn expire_offer(state: &Arc<State>, id: &str) {
+    let offer = state.offers.lock().unwrap().remove(id);
+    if let Some(o) = offer {
+        state.declined.lock().unwrap().insert(pair_key(&o.a, &o.b));
+        for who in [&o.a, &o.b] {
+            let writer = {
+                state
+                    .games
+                    .lock()
+                    .unwrap()
+                    .get(who)
+                    .map(|g| g.writer.clone())
+            };
+            if let Some(wr) = writer {
+                let _ = gsend(&wr, *b"+kep", types::SUB_ZERO, &[("ID", id)], &[]).await;
+            }
+        }
+    }
+}
+
+async fn answer_offer(state: &Arc<State>, me: &str, id: &str, accept: bool) {
+    let completed = {
+        let mut offers = state.offers.lock().unwrap();
+        let Some(o) = offers.get_mut(id) else { return };
+        if !o.contains(me) || o.deadline <= Instant::now() {
+            return;
+        }
+        if !accept {
+            Some((false, o.a.clone(), o.b.clone()))
+        } else {
+            if me == o.a {
+                o.a_accept = true
+            } else {
+                o.b_accept = true
+            }
+            if o.a_accept && o.b_accept {
+                Some((true, o.a.clone(), o.b.clone()))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some((both, a, b)) = completed {
+        if both {
+            if state.offers.lock().unwrap().remove(id).is_some() {
+                pair_players(state, Some((a, b)), false).await;
+            }
+        } else {
+            expire_offer(state, id).await;
+        }
+    }
 }
 
 /// Pair two players and push `+ses` to both: the first eligible two of
 /// the quick-match queue, or `chosen` (host first) for a challenge agreed
 /// in a room.
-async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
+async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>, challenge: bool) {
     // One lock order for queue and sessions everywhere. Reserve both
     // sessions and a *bound* UDP socket before exposing a pair to peers.
     let (pair, relay_socket, peers) = {
@@ -1798,12 +2018,19 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
         let (pick, dead) = if chosen.is_some() {
             (chosen.clone(), Vec::new())
         } else {
-            pick_pair(
-                &views,
+            let held = state.offers.lock().unwrap();
+            let blocked = state.declined.lock().unwrap();
+            let available: Vec<_> = views
+                .into_iter()
+                .filter(|(n, _, _)| !held.values().any(|o| o.contains(n)))
+                .collect();
+            pick_pair_filtered(
+                &available,
                 &pair_ips,
                 state.cfg.limits.max_pairs,
                 state.egress_capped(),
                 state.cfg.limits.max_pairs_per_ip,
+                &blocked,
             )
         };
         for name in &dead {
@@ -1827,7 +2054,7 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
         let relay_mode = state.cfg.relay.mode.as_str();
         let (relay_port, relay_socket, relay_tokens) = if relay_mode == "always" {
             let Some(port) = state.relay_ports.lock().unwrap().pop() else {
-                if chosen.is_none() {
+                if !challenge {
                     q.push_front(b_name);
                     q.push_front(a_name);
                 }
@@ -1839,7 +2066,7 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
                 Ok(sock) => sock,
                 Err(_err) => {
                     state.relay_ports.lock().unwrap().push(port);
-                    if chosen.is_none() {
+                    if !challenge {
                         q.push_front(b_name);
                         q.push_front(a_name);
                     }
@@ -1849,7 +2076,7 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
             };
             if sock.set_nonblocking(true).is_err() {
                 state.relay_ports.lock().unwrap().push(port);
-                if chosen.is_none() {
+                if !challenge {
                     q.push_front(b_name);
                     q.push_front(a_name);
                 }
@@ -1859,7 +2086,7 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
                 Ok(sock) => sock,
                 Err(_err) => {
                     state.relay_ports.lock().unwrap().push(port);
-                    if chosen.is_none() {
+                    if !challenge {
                         q.push_front(b_name);
                         q.push_front(a_name);
                     }
@@ -1926,15 +2153,23 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
             Some([a_name.clone(), b_name.clone()]),
         );
     }
-    let track = pick_track(
-        &state.cfg.session.quick_tracks,
-        state.cfg.session.quick_track,
-        rand::random(),
-    );
+    let track = state
+        .games
+        .lock()
+        .unwrap()
+        .get(&a_name)
+        .and_then(|g| g.quick_track)
+        .unwrap_or_else(|| {
+            pick_track(
+                &state.cfg.session.quick_tracks,
+                state.cfg.session.quick_track,
+                rand::random(),
+            )
+        });
     // A challenge carries its own event: the two clients agreed on it in
     // the challenge text, and the game keeps that choice when `P1` is
     // empty. Only a quick match gets a course from here.
-    let track = if chosen.is_some() {
+    let track = if challenge {
         info!(session = %name, "pairing challenge");
         String::new()
     } else {
@@ -2186,12 +2421,31 @@ fn qmfp_ranked(qmfp: Option<&str>) -> bool {
 /// Returns the two names in queue order plus dead names to drop. Blocked
 /// waiters are skipped in place (they retry on the next quik); when no pair
 /// is eligible the queue is left untouched apart from dead pruning.
+#[cfg(test)]
 fn pick_pair(
     waiters: &[(String, Option<IpAddr>, bool)],
     pair_ips: &[(IpAddr, IpAddr)],
     max_pairs: usize,
     egress_capped: bool,
     max_pairs_per_ip: usize,
+) -> (Option<(String, String)>, Vec<String>) {
+    pick_pair_filtered(
+        waiters,
+        pair_ips,
+        max_pairs,
+        egress_capped,
+        max_pairs_per_ip,
+        &HashSet::new(),
+    )
+}
+
+fn pick_pair_filtered(
+    waiters: &[(String, Option<IpAddr>, bool)],
+    pair_ips: &[(IpAddr, IpAddr)],
+    max_pairs: usize,
+    egress_capped: bool,
+    max_pairs_per_ip: usize,
+    blocked: &HashSet<(String, String)>,
 ) -> (Option<(String, String)>, Vec<String>) {
     let dead: Vec<String> = waiters
         .iter()
@@ -2219,6 +2473,9 @@ fn pick_pair(
                 continue;
             };
             if waiters[j].2 != waiters[i].2 {
+                continue;
+            }
+            if blocked.contains(&pair_key(&waiters[i].0, &waiters[j].0)) {
                 continue;
             }
             if on_ip(b) >= max_pairs_per_ip {
@@ -2325,6 +2582,8 @@ fn build_state(cfg: Config, ports: Vec<u16>, server_key: String) -> Arc<State> {
         games: Mutex::new(HashMap::new()),
         buddies: Mutex::new(HashMap::new()),
         queue: Mutex::new(VecDeque::new()),
+        offers: Mutex::new(HashMap::new()),
+        declined: Mutex::new(HashSet::new()),
         pairs: Mutex::new(HashMap::new()),
         pair_ended: Mutex::new(HashMap::new()),
         conns_per_ip: Mutex::new(HashMap::new()),
@@ -2707,6 +2966,58 @@ mod tests {
         let s2 = r2.recv().await;
         r2.expect(&s2, "+ses");
         assert_eq!(s1.get("OPPO"), Some("rk2"));
+    }
+
+    #[tokio::test]
+    async fn cpu_racers_both_accept_before_a_session_starts() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut a, _ba) = login(&state, lp, gp, bp, "ride-a").await;
+        let (mut b, _bb) = login(&state, lp, gp, bp, "ride-b").await;
+        let search = [("KIND", "DeathRace"), ("QMFP", ",1,1,1,1"), ("RIDE", "1")];
+        a.send(types::QUIK, &search).await;
+        let course = a.until("quik").await.get("P1").unwrap().to_string();
+        b.send(types::QUIK, &search).await;
+        assert!(b.until("quik").await.get("P1").is_some());
+        let offer_a = a.until("+fnd").await;
+        let offer_b = b.until("+fnd").await;
+        assert_eq!(offer_a.get("ID"), offer_b.get("ID"));
+        let id = offer_a.get("ID").unwrap();
+        a.send(*b"aifl", &[("ID", id), ("ACTION", "accept")]).await;
+        assert!(tokio::time::timeout(Duration::from_millis(200), a.recv())
+            .await
+            .is_err());
+        b.send(*b"aifl", &[("ID", id), ("ACTION", "accept")]).await;
+        let sa = a.until("+ses").await;
+        let sb = b.until("+ses").await;
+        assert_eq!(sa.get("NAME"), sb.get("NAME"));
+        assert_eq!(sa.get("P1"), Some(course.as_str()));
+        assert_eq!(sa.get("OPPO"), Some("ride-b"));
+        assert_eq!(sb.get("OPPO"), Some("ride-a"));
+    }
+
+    #[tokio::test]
+    async fn declining_keeps_both_waiters_and_allows_a_new_opponent() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut a, _ba) = login(&state, lp, gp, bp, "keep-a").await;
+        let (mut b, _bb) = login(&state, lp, gp, bp, "keep-b").await;
+        let (mut c, _bc) = login(&state, lp, gp, bp, "keep-c").await;
+        let search = [("KIND", "DeathRace"), ("QMFP", ",1,1,1,1"), ("RIDE", "1")];
+        a.send(types::QUIK, &search).await;
+        a.until("quik").await;
+        b.send(types::QUIK, &search).await;
+        b.until("quik").await;
+        let id = a.until("+fnd").await.get("ID").unwrap().to_string();
+        b.until("+fnd").await;
+        b.send(*b"aifl", &[("ID", &id), ("ACTION", "keep")]).await;
+        a.until("+kep").await;
+        b.until("+kep").await;
+        assert_eq!(state.queue.lock().unwrap().len(), 2);
+        c.send(types::QUIK, &search).await;
+        c.until("quik").await;
+        let offer_a = a.until("+fnd").await;
+        let offer_c = c.until("+fnd").await;
+        assert_eq!(offer_a.get("ID"), offer_c.get("ID"));
+        assert!(state.queue.lock().unwrap().contains(&"keep-b".to_string()));
     }
 
     async fn enroll(sock: &tokio::net::UdpSocket, relay: &str, role: u8, token: &str) -> [u8; 8] {
