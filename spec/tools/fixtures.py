@@ -18,6 +18,7 @@ RELAY = 0xFF
 RACE = b"0123456789abcdef"
 BLOCK_BYTES = 0xC44
 PIECE = 1100
+NONE = 2**32 - 1
 
 KINDS = {
     "hello": 0x01, "refuse": 0x02, "player-data": 0x03, "race": 0x04, "ready": 0x05,
@@ -25,7 +26,8 @@ KINDS = {
     "keep-alive": 0x14, "quit": 0x20, "dropped": 0x21, "result": 0x22, "closed": 0x23,
 }
 CONTROL = {k for k, v in KINDS.items() if v < 0x10 or v >= 0x20}
-MISMATCHES = ["simulation", "content", "settings", "pick", "event", "player-data", "opening"]
+MISMATCHES = ["simulation", "content", "settings", "pick", "event", "player-data", "opening",
+              "assignment"]
 PROFILES = {"play": 1, "test": 2}
 DELIVERIES = {"forwarded": 1, "framed": 2}
 MODES = ["race", "slope-style", "half-pipe", "big-air", "rival-time", "rival-points"]
@@ -79,7 +81,8 @@ def samples(m):
 
 
 def frames(m):
-    out = struct.pack("<IiB", m["first_tick"], m["lead"], len(m["frames"]))
+    lead = NONE if m["lead"] is None else m["lead"]
+    out = struct.pack("<IIB", m["first_tick"], lead, len(m["frames"]))
     before = [None] * 6
     for f in m["frames"]:
         now = [f["samples"].get(str(slot)) for slot in range(6)]
@@ -255,13 +258,16 @@ def packets():
             held, held, held, pad((0, 255), (9, 130)), pad(), pad()]}, received=2, **middle)),
         ("peer-input", packet("peer-input", RELAY, {
             "slot": 1, "first_tick": 297, "samples": [pad((4, 1))]}, received=2, **middle)),
-        ("frames", packet("frames", RELAY, {"first_tick": 600, "lead": -1500, "frames": [
+        # Player 1 lets go of everything, is filled in twice and is then out.
+        ("frames", packet("frames", RELAY, {"first_tick": 600, "lead": 1500, "frames": [
             {"samples": both, "filled": []},
             {"samples": both, "filled": [1]},
-            {"samples": {"0": pad((0, 254)), "1": pad()}, "filled": [0, 1]},
+            {"samples": {"0": pad((0, 254)), "1": pad()}, "filled": [1]},
             {"samples": {"0": pad()}, "filled": []},
-            {"samples": {"0": pad(), "1": pad()}, "filled": []},
+            {"samples": {"0": pad()}, "filled": [0]},
         ]}, received=2, **middle)),
+        ("frames-without-a-lead", packet("frames", RELAY, {
+            "first_tick": 0, "lead": None, "frames": [{"samples": both, "filled": [0]}]})),
         ("state-hash", packet("state-hash", 1, STATE, received=2, **middle)),
         ("keep-alive", packet("keep-alive", RELAY, received=2, **middle)),
         ("quit", packet("quit", 1, number=3, received=2, **middle)),
@@ -278,7 +284,7 @@ def packets():
                                           sent=2**32 - 1, echo={"sent": 0, "held": 2**32 - 2})),
         ("input-at-its-limit", packet("input", 0, {"first_tick": LAST, "samples": [pad()] * 64})),
         ("frames-at-their-limit", packet("frames", RELAY, {
-            "first_tick": LAST, "lead": -2**31, "frames": [{"samples": both, "filled": []}] * 64})),
+            "first_tick": LAST, "lead": NONE - 1, "frames": [{"samples": both, "filled": []}] * 64})),
         ("peer-input-of-slot-5", packet("peer-input", RELAY, {
             "slot": 5, "first_tick": 0, "samples": [pad()]})),
         ("dropped-at-its-limit", packet("dropped", RELAY, {
@@ -307,6 +313,13 @@ def packets():
 
     ranked = {"ranked": True, "rules": 0x1C0}
     one = [pad((0, 1))]
+    # What no race of two has, but what any reader has to take.
+    codec_only = {
+        "race-of-a-test", "need-tick-at-its-limit", "input-at-its-limit", "frames-at-their-limit",
+        "frames-without-a-lead", "peer-input-of-slot-5", "dropped-at-its-limit", "result",
+        "result-at-its-limit", "as-large-as-a-packet-can-be",
+    }
+    assert codec_only < set(by_name)
     assert len(by_name["as-large-as-a-packet-can-be"]) == 1176
     past = {"first_tick": LAST + 1}
     frame = {"samples": {"0": pad()}, "filled": []}
@@ -330,7 +343,7 @@ def packets():
         ("needed-tick-past-the-last", changed("ready", 26, b"\0\0\0\x01"), "value"),
         ("held-without-an-echo", changed("hello-first-packet", 34, b"\x01"), "value"),
         ("mismatch-0", changed("refuse", 42, b"\0"), "value"),
-        ("mismatch-8", changed("refuse", 42, b"\x08"), "value"),
+        ("mismatch-9", changed("refuse", 42, b"\x09"), "value"),
         ("piece-3", changed("player-data-to-the-relay", 43, b"\x03"), "value"),
         ("piece-of-slot-6", changed("player-data-to-the-relay", 42, b"\x06"), "value"),
         ("piece-too-short", by_name["player-data-to-the-relay"][:-1], "length"),
@@ -394,6 +407,9 @@ def packets():
         "play-with-a-block": {"humans": [
             described()["humans"][0],
             {"persona": wide(2), "character": 7, "loadout": {"block": wide(1)}}]},
+        "play-with-a-preset-nobody-defined": {"humans": [
+            described()["humans"][0],
+            {"persona": wide(2), "character": 7, "loadout": {"preset": 1}}]},
         "play-of-three": {"humans": cpus["humans"]},
         "the-same-player-twice": {"humans": [described()["humans"][0]] * 2},
         "the-same-player-twice-of-three": {
@@ -417,7 +433,8 @@ def packets():
     }.items():
         invalid.append((f"race-{name}", broken("race", RELAY, described(**changes)), "value"))
     return {
-        "packets": [{"name": n, "hex": by_name[n], "packet": p} for n, p in valid],
+        "packets": [{"name": n, "hex": by_name[n], "packet": p, "codec_only": n in codec_only}
+                    for n, p in valid],
         "invalid": [{"name": n, "hex": b, "error": e} for n, b, e in invalid],
     }
 
@@ -441,9 +458,24 @@ def inputs():
         ("past the limit", 30, [c], "too-far-ahead", 30),
         ("past the limit, with a part before it", 27, [c, c], "too-far-ahead", 30),
     ]
-    return {"ticks_per_sample": 3, "limit": 30, "steps": [
-        {"why": why, "first_tick": t, "samples": s, "result": r, "next": n}
-        for why, t, s, r, n in steps]}
+    steps = [{"why": why, "first_tick": t, "samples": s, "result": r, "next": n}
+             for why, t, s, r, n in steps]
+    # Samples nobody needs any more, and a frame closed without one.
+    settled = [
+        {"why": "a new track", "first_tick": 0, "samples": [a, b, c, c], "result": "new",
+         "next": 12},
+        {"why": "everyone has the first 6 ticks", "forget": 6, "next": 12},
+        {"why": "settled ticks aren't compared, the ones after them are new", "first_tick": 0,
+         "samples": [b, b, c, c, a], "result": "new", "next": 15},
+        {"why": "a kept tick still is", "first_tick": 3, "samples": [b, b], "result": "conflict",
+         "next": 15},
+        {"why": "the frames up to 21 were closed without it", "skip": 21, "next": 21},
+        {"why": "a late release, with the next sample in time", "first_tick": 15,
+         "samples": [c, c, a], "result": "new", "next": 24},
+        {"why": "only late samples", "first_tick": 15, "samples": [a], "result": "nothing",
+         "next": 24},
+    ]
+    return {"ticks_per_sample": 3, "limit": 30, "steps": steps, "settled": settled}
 
 
 # ---- hashes.json ------------------------------------------------------------
@@ -471,14 +503,19 @@ def hashes():
     states = [{"random": [1, 2, 3, 4, 5, 6], "riders": [rider, rider]},
               {"random": [2, 2, 3, 4, 5, 7], "riders": [rider, moved]},
               {"random": [2, 2, 3, 4, 5, 7], "riders": [moved, moved]}]
+    # Minus zero equals zero as a number, and not here.
+    zero = [[{"random": [0] * 6, "riders": [
+        rider | {"position": [x, 0.0, 0.0]}, rider]}] for x in (0.0, -0.0)]
+    by_name = {p["name"]: p["packet"]["message"] for p in packets()["packets"]}
+    other = b"0123456789abcdeg"
+    bodies = [(RACE, "race"), (other, "race"), (RACE, "race-ranked"), (RACE, "race-of-a-test")]
     return {
         "fnv1a": [{"text": t, "hash": wide(fnv(t.encode()))} for t in ("", "a", "foobar")],
-        "races": [
-            {"race": RACE.hex(), "digest": digest(described())},
-            {"race": b"0123456789abcdeg".hex(), "digest": digest(described(), b"0123456789abcdeg")},
-        ],
+        "races": [{"race": i.hex(), "packet": n, "digest": digest(by_name[n], i)}
+                  for i, n in bodies],
         "block": {"rule": "byte i is i mod 251", "bytes": BLOCK_BYTES, "hash": wide(fnv(BLOCK))},
         "states": [s | h for s, h in zip(states, chain(states))],
+        "zeros": [s | h for z in zero for s, h in zip(z, chain(z))],
     }
 
 
@@ -487,25 +524,211 @@ def hashes():
 
 def lobby():
     both = "forwarded,framed"
-    cases = [
-        ("a stock server", None, None, False, "stock"),
-        ("one that was not stock before", None, None, True, "changed"),
-        ("capabilities without a version", None, both, False, "stock"),
-        ("this version", "1", both, False, "race:forwarded,framed"),
-        ("this version among others", "1,2", "framed", True, "race:framed"),
-        ("a word nobody knows", "1", "teleport,forwarded", False, "race:forwarded"),
-        ("only unknown words", "1", "teleport", False, "server-too-old"),
-        ("no capabilities", "1", None, False, "server-too-old"),
-        ("a newer server", "2,3", both, False, "game-too-old"),
-        ("an older server", "0", both, False, "server-too-old"),
-        ("an older and a newer version", "0,2", both, False, "game-too-old"),
-        ("11 is not 1", "11", both, False, "game-too-old"),
-        ("not a number", "1,x", both, False, "unreadable"),
-        ("an empty field", "", both, False, "unreadable"),
+    one = {"versions": [1], "deliveries": ["forwarded", "framed"]}
+    simple = {"versions": [1], "deliveries": ["forwarded"]}
+    framed = {"versions": [1], "deliveries": ["framed"]}
+    two = {"versions": [2], "deliveries": ["forwarded"]}
+    newest = {"versions": [2, 1], "deliveries": ["forwarded"]}
+
+    def fields(v, c):
+        return {"S3NP": v, "S3CAP": c}
+
+    offers = [
+        ("a stock server", None, None, False, one, "stock"),
+        ("one that was not stock before", None, None, True, one, "changed"),
+        ("capabilities without a version", None, both, False, one, "stock"),
+        ("this version", "1", both, False, one, "1:forwarded,framed"),
+        ("this version among others", "1,2", "framed", True, one, "1:framed"),
+        ("a word nobody knows", "1", "teleport,forwarded", False, one, "1:forwarded"),
+        ("only unknown words", "1", "teleport", False, one, "server-too-old"),
+        ("a delivery this game doesn't have", "1", "framed", False, simple, "server-too-old"),
+        ("a game with one delivery", "1", both, False, simple, "1:forwarded"),
+        ("the best version of several", "1,2,3", both, False, newest, "2:forwarded"),
+        ("a newer server", "2,3", both, False, one, "game-too-old"),
+        ("an older server", "1", both, False, two, "server-too-old"),
+        ("an older and a newer version", "1,3", both, False, two, "game-too-old"),
+        ("11 is not 1", "11", both, False, one, "game-too-old"),
     ]
-    return {"cases": [
-        {"why": why, "S3NP": v, "S3CAP": c, "known": known, "result": r}
-        for why, v, c, known, r in cases]}
+    # One grammar for all of the messages.
+    malformed = [
+        ("not a number", "1,x", both), ("an empty field", "", both), ("an empty part", "1,", both),
+        ("version 0", "0,1", both), ("a sign", "+1", both), ("a space", "1, 2", both),
+        ("a leading zero", "01", both), ("version 65536", "65536", both),
+        ("a version twice", "1,1", both), ("no capabilities", "1", None),
+        ("empty capabilities", "1", ""), ("a word twice", "1", "framed,framed"),
+        ("a capital letter", "1", "Framed"),
+    ]
+    offers += [(why, v, c, False, one, "unreadable") for why, v, c in malformed]
+    answers = [
+        ("a stock game", None, None, one, "stock"),
+        ("what was offered", "1", both, one, "1:forwarded,framed"),
+        ("less than was offered", "1", "framed", one, "1:framed"),
+        ("a word this server doesn't have", "1", both, simple, "1:forwarded"),
+        ("two versions", "1,2", both, one, "malformed"),
+        ("a version that wasn't offered", "2", both, one, "version"),
+        ("no common delivery", "1", "framed", simple, "capability"),
+        ("only unknown words", "1", "teleport", one, "capability"),
+        ("no version", None, both, one, "malformed"),
+    ] + [(why, v, c, one, "malformed") for why, v, c in malformed]
+    pairs = [
+        ("both can do both", one, one, "1:forwarded"),
+        ("one can only forward", simple, one, "1:forwarded"),
+        ("one can only do frames", one, framed, "1:framed"),
+        ("nothing in common", simple, framed, "none"),
+        ("another version", simple, two, "none"),
+    ]
+    selections = [
+        ("the one both have", "1", "forwarded", simple, "forwarded"),
+        ("one of two", "1", "framed", one, "framed"),
+        ("a delivery this game didn't say", "1", "framed", simple, "unreadable"),
+        ("a version this game didn't say", "2", "forwarded", simple, "unreadable"),
+        ("more than one", "1", both, one, "unreadable"),
+        ("none", None, None, one, "unreadable"),
+    ]
+    return {
+        "offers": [{"why": w, **fields(v, c), "known": k, "build": b, "result": r}
+                   for w, v, c, k, b, r in offers],
+        "answers": [{"why": w, **fields(v, c), "build": b, "result": r}
+                    for w, v, c, b, r in answers],
+        "pairs": [{"why": w, "a": a, "b": b, "result": r} for w, a, b, r in pairs],
+        "selections": [{"why": w, **fields(v, c), "build": b, "result": r}
+                       for w, v, c, b, r in selections],
+    }
+
+
+# ---- times.json -------------------------------------------------------------
+
+
+def starts():
+    """When tick 0 is on a player's clock, from the start it got at `now`."""
+    cases = [
+        # why, now, sent, at, the echo's sent and held
+        ("there and back in 40 ms", 900_000, 5_000_000, 6_000_000, (800_000, 60_000)),
+        ("an odd round trip is halved down", 900_001, 5_000_000, 6_000_000, (800_000, 60_000)),
+        ("no echo: no time on the way", 900_000, 5_000_000, 6_000_000, None),
+        ("held for longer than it was away", 900_000, 5_000_000, 6_000_000, (800_000, 100_001)),
+        ("held for exactly as long", 900_000, 5_000_000, 6_000_000, (800_000, 100_000)),
+        ("the start has passed", 900_000, 5_000_000, 4_700_000, (800_000, 60_000)),
+        ("it is this moment", 900_000, 5_000_000, 5_000_000, (900_000, 0)),
+        ("the relay's clock wraps in between", 900_000, 2**32 - 400_000, 600_000,
+         (800_000, 60_000)),
+        ("it wraps after a start that has passed", 900_000, 100_000, 2**32 - 100_000, None),
+        ("the player's clock has wrapped", 2**32 + 50_000, 5_000_000, 6_000_000,
+         (2**32 - 10_000, 20_000)),
+    ]
+    out = []
+    for why, now, sent, at, echo in cases:
+        left = (at - sent + 2**31) % 2**32 - 2**31
+        away = (now - echo[0]) % 2**32 - echo[1] if echo else 0
+        out.append({
+            "why": why, "now": now, "sent": sent, "at": at,
+            "echo": echo and {"sent": echo[0], "held": echo[1]},
+            "start": now + left - max(away, 0) // 2,
+        })
+    return out
+
+
+def close(case):
+    """The frames a relay closes, from the samples as they come in. `lead` is
+    the one each player is told with its newest frame."""
+    rate, stride = case["tick_rate"], case["ticks_per_sample"]
+    neutral = [0] * case["channels"]
+    limit = -(-2 * rate // stride)
+    have = [{}, {}]
+    fills, gone = [0, 0], {}
+    frames, leads, dropped = [], [[], []], []
+    events = sorted(case["events"], key=lambda e: e["at"])
+
+    def deadline(n):
+        return -(-n * stride * 1_000_000 // rate)
+
+    def close_one():
+        n = len(frames)
+        samples, filled = {}, []
+        for slot in range(2):
+            if slot in gone:
+                continue
+            got = have[slot].get(n)
+            if got is None:
+                filled.append(slot)
+                fills[slot] += 1
+            else:
+                fills[slot] = 0
+            before = frames[-1]["samples"][str(slot)] if frames else neutral
+            samples[str(slot)] = before if got is None else got[1]
+            leads[slot].append(None if got is None else deadline(n) - got[0])
+        frames.append({"samples": samples, "filled": filled})
+        for slot in filled:
+            if fills[slot] == limit:
+                out(slot, "silent")
+
+    def out(slot, reason):
+        gone[slot] = reason
+        dropped.append({"slot": slot, "tick": len(frames) * stride, "reason": reason})
+
+    def all_there():
+        left = [s for s in range(2) if s not in gone]
+        return left and all(len(frames) in have[s] for s in left)
+
+    def close_until(now, inclusive):
+        while len(gone) < 2 and (
+            all_there() or deadline(len(frames)) < now + inclusive
+        ):
+            close_one()
+
+    for e in events:
+        # What comes at the very moment a frame has to close is in time.
+        close_until(e["at"], 0)
+        if e["slot"] in gone:
+            continue
+        if "quit" in e:
+            out(e["slot"], "quit")
+            continue
+        for i, sample in enumerate(e.get("samples", [])):
+            n = e["first_tick"] // stride + i
+            # What is closed already stays as it is.
+            if n >= len(frames):
+                have[e["slot"]].setdefault(n, (e["at"], sample))
+    close_until(case["until"], 1)
+    return case | {"frames": frames, "leads": leads, "dropped": dropped}
+
+
+def closings():
+    a, b, c, off = [9, 0], [0, 5], [1, 1], [0, 0]
+
+    def case(why, until, *events, rate=120, stride=3):
+        # Player 0 is always there in time, unless an event says otherwise.
+        n = until * rate // (stride * 1_000_000) + 1
+        steady = {"at": -50_000, "slot": 0, "first_tick": 0, "samples": [a] * n}
+        return close({"why": why, "tick_rate": rate, "ticks_per_sample": stride, "channels": 2,
+                      "until": until, "events": [steady, *events]})
+
+    def sent(at, first_tick, *samples):
+        return {"at": at, "slot": 1, "first_tick": first_tick, "samples": list(samples)}
+
+    two_s = 80 * 25_000
+    return [
+        case("both early: closed before their time", 60_000, sent(-40_000, 0, b, b, c)),
+        case("in time to the microsecond", 30_000, sent(-1, 0, b), sent(25_000, 3, c)),
+        case("a microsecond late", 60_000, sent(0, 0, b), sent(25_001, 3, c, c)),
+        case("a late release, with the next sample in time", 80_000, sent(-1, 0, b),
+             sent(60_000, 3, off, off, off, c)),
+        case("2 seconds without any input", two_s + 100_000),
+        case("input again just before 2 seconds", two_s + 60_000,
+             sent(79 * 25_000, 237, b, b, b, b)),
+        case("input again just after that", two_s + 60_000, sent(79 * 25_000 + 1, 237, b, b, b, b)),
+        case("2 seconds after some input", two_s + 200_000, sent(-1, 0, b, b)),
+        case("a player quits", 110_000, sent(-1, 0, b, b, b), {"at": 30_000, "slot": 1,
+                                                                "quit": True}),
+        case("2 seconds that are no whole number of samples", 2_400_000, sent(0, 0, b), rate=50,
+             stride=8),
+        case("a rate with no whole number of microseconds", 50_000, sent(16_667, 1, b), rate=60,
+             stride=1),
+    ]
+
+
+def times():
+    return {"starts": starts(), "closings": closings()}
 
 
 # ---- sessions.json ----------------------------------------------------------
@@ -519,6 +742,9 @@ class Script:
     def __init__(self, name, end, **setup):
         self.script = {"name": name, "end": end} | setup | {"steps": []}
         self.at = 0
+        # By the other side's sender number: the time of its latest packet
+        # that was fine, and the number of its last control message.
+        self.heard, self.received = {}, {}
 
     def step(self, action, value, result, phase, sending, at=None):
         self.at = self.at + 100 if at is None else at
@@ -527,10 +753,16 @@ class Script:
         return self
 
     def get(self, p, result, phase, sending, at=None):
-        p = p | {"sent": (self.at + 100 if at is None else at) * 1000}
+        at = self.at + 100 if at is None else at
+        p = {**p, "sent": at * 1000}
         step = {"hex": encode(p), "kind": p["kind"]}
         if self.script["end"] == "relay":
             step["from"] = p["sender"]
+        if result == "ok":
+            # The clocks of both sides are the same here.
+            self.heard[p["sender"]] = at
+            last = self.received.get(p["sender"], 0)
+            self.received[p["sender"]] = max(last, p["number"])
         return self.step("receive", step, result, phase, sending, at)
 
     def do(self, action, phase, sending, at=None, result="ok", **values):
@@ -538,6 +770,25 @@ class Script:
 
     def wait(self, at, phase, sending):
         return self.do("nothing", phase, sending, at)
+
+    def sends(self, *packets):
+        """Everything the end sends at this step, to the byte. Each is the
+        kind, the message, the number and the needed tick; for the relay with
+        the slot it goes to before that."""
+        out = []
+        for p in packets:
+            to = p[0] if self.script["end"] == "relay" else None
+            kind, message, number, need = p[-4:]
+            other = RELAY if to is None else to
+            heard = self.heard.get(other)
+            echo = heard and {"sent": heard * 1000, "held": (self.at - heard) * 1000}
+            sender = RELAY if to is not None else self.script["place"]["slot"]
+            made = encode(packet(kind, sender, message, number=number, need_tick=need,
+                                 received=self.received.get(other, 0), sent=self.at * 1000,
+                                 echo=echo or None))
+            out.append({"hex": made, "kind": kind} | ({} if to is None else {"to": to}))
+        self.script["steps"][-1]["out"] = out
+        return self
 
 
 def ready(sender, number=2, received=1, opening=7, m=None):
@@ -549,52 +800,202 @@ def ended(ticks, *standings, h=99):
     return {"ticks": ticks, "hash": wide(h), "standings": list(standings)}
 
 
+ROSTER = [3, 7]
+HELD, LEFT = pad((0, 255)), pad((9, 127))
+
+
 def player_scripts():
     r = packet("race", RELAY, described(), received=1)
     start = packet("start", RELAY, {"at": 2_400_000}, number=2, received=2)
-    finish = ended(0, standing("riding"), standing("quit"))
     quit_0 = {"slot": 1, "tick": 0, "reason": "quit"}
+    place = {"slot": 0, "persona": wide(0xA11CE), "profile": "play", "ranked": False,
+             "delivery": "forwarded"}
 
-    def player(name, character=3, **changes):
-        s = Script(name, "player", slot=0, race=RACE.hex(), hello=hello(character, **changes))
+    def player(name, character=3, place=place, **changes):
+        s = Script(name, "player", race=RACE.hex(), place=place,
+                   hello=hello(character, **changes))
         return s.wait(100, "joining", "hello")
 
-    def racing(name):
-        s = player(name).get(r, "ok", "loading", None)
-        s.do("loaded", "ready", "ready", opening=wide(7))
+    def racing(name, r=r, place=place):
+        s = player(name, place=place).get(r, "ok", "loading", None)
+        s.do("loaded", "ready", "ready", characters=ROSTER, opening=wide(7))
         return s.get(start, "ok", "racing", None)
 
-    return [
+    def peer(first_tick, *samples, slot=1, need=0, received=2):
+        return packet("peer-input", RELAY, {"slot": slot, "first_tick": first_tick,
+                                            "samples": list(samples)},
+                      need_tick=need, received=received)
+
+    def alive(received, need=0):
+        return packet("keep-alive", RELAY, received=received, need_tick=need)
+
+    def dropped(tick, slot=1, reason="silent", need=0):
+        return packet("dropped", RELAY, {"slot": slot, "tick": tick, "reason": reason},
+                      number=3, received=2, need_tick=need)
+
+    def ran(*inputs):
+        return [{str(slot): v for slot, v in enumerate(i) if v is not None} for i in inputs]
+
+    def own(first_tick, *samples):
+        return {"first_tick": first_tick, "samples": list(samples)}
+
+    off = pad()
+    made = [off, off, HELD, LEFT]
+    end = ended(12, standing("finished", 9, 100), standing("did-not-finish", 0, 50))
+    agreed = packet("closed", RELAY, {"verdict": "agreed"}, number=3, received=3, need_tick=12)
+    whole = (
         player("a race from the first packet to the last")
+        .sends(("hello", hello(3), 1, 0))
         .get(packet("keep-alive", RELAY), "ok", "joining", "hello")
         .get(r, "ok", "loading", None)
+        .sends(("keep-alive", {}, 0, 0))
         .get(r, "ok", "loading", None)
-        .do("loaded", "ready", "ready", opening=wide(7))
+        .do("loaded", "loading", None, result="conflict", characters=[3, 8], opening=wide(7))
+        .do("loaded", "ready", "ready", characters=ROSTER, opening=wide(7))
+        .sends(("ready", {"race": digest(described()), "opening": wide(7)}, 2, 0))
         .get(r, "ok", "ready", "ready")
-        .get(start, "ok", "racing", None)
-        .get(start, "ok", "racing", None)
-        .get(packet("dropped", RELAY, quit_0, number=3, received=2), "ok", "racing", None)
-        .do("finish", "reporting", "result", report=finish)
-        .get(packet("keep-alive", RELAY, received=3), "ok", "reporting", None)
-        .get(packet("closed", RELAY, {"verdict": "unconfirmed"}, number=4, received=3),
-             "ok", "closed:unconfirmed", None)
-        .get(packet("closed", RELAY, {"verdict": "unconfirmed"}, number=4, received=3),
-             "ok", "closed:unconfirmed", None)
+        # Sent at 800 ms, for 1,000 ms later.
+        .get(packet("start", RELAY, {"at": 1_800_000}, number=2, received=2,
+                    echo={"sent": 600_000, "held": 160_001}), "ok", "racing", None)
+        .sends(("keep-alive", {}, 0, 0))
+        .do("start", "racing", None, start=1_780_001)
+        .do("push", "racing", None, samples=made)
+        .sends(("input", own(0, *made), 0, 0))
+        .get(peer(0, off, LEFT, need=6), "ok", "racing", None)
+        .sends(("input", own(6, HELD, LEFT), 0, 6))
+        .do("run", "racing", None, at=1_800, inputs=ran(*[[off, off]] * 3, *[[off, LEFT]] * 3))
+        # The first of these is there already.
+        .get(peer(3, LEFT, LEFT, HELD, need=6), "ok", "racing", None)
+        .do("run", "racing", None, inputs=ran(*[[HELD, LEFT]] * 3, *[[LEFT, HELD]] * 3))
+        .sends(("input", own(6, HELD, LEFT), 0, 12))
+        # The last samples aren't acknowledged yet, so they go on.
+        .do("finish", "reporting", "result", report=end)
+        .sends(("result", end, 3, 12), ("input", own(6, HELD, LEFT), 0, 12))
+        .do("quit", "reporting", "result")
+        .sends(("result", end, 3, 12), ("input", own(6, HELD, LEFT), 0, 12))
+        .get(alive(3, need=9), "ok", "reporting", None)
+        .sends(("input", own(9, LEFT), 0, 12))
+        .get(alive(3, need=12), "ok", "reporting", None)
+        .sends()
+        .get(agreed, "ok", "closed:agreed", None)
+        .sends(("keep-alive", {}, 0, 12))
+        .get(agreed, "ok", "closed:agreed", None)
+        .sends(("keep-alive", {}, 0, 12))
+        .script
+    )
+
+    by_frames = described(delivery="framed")
+    f_race = packet("race", RELAY, by_frames, received=1)
+    f_place = place | {"delivery": "framed"}
+
+    def framed(name):
+        s = player(name, place=f_place).get(f_race, "ok", "loading", None)
+        return s.do("loaded", "ready", "ready", characters=ROSTER, opening=wide(7))
+
+    def frames(first_tick, *all_frames, lead=None, need=0, received=2):
+        made = [{"samples": {str(i): v for i, v in enumerate(f[0]) if v is not None},
+                 "filled": f[1]} for f in all_frames]
+        return packet("frames", RELAY, {"first_tick": first_tick, "lead": lead, "frames": made},
+                      need_tick=need, received=received)
+
+    late = packet("start", RELAY, {"at": 450_000}, number=2, received=2, need_tick=6)
+    alone = ended(9, standing("finished", 8, 10), standing("dropped", 0, 5))
+    unconfirmed = packet("closed", RELAY, {"verdict": "unconfirmed"}, number=4, received=3,
+                         need_tick=9)
+
+    def framed_racing(name):
+        """Two frames were closed before the start came, both without player
+        0's samples; it sends from the next one on."""
+        return (
+            framed(name)
+            .get(frames(0, ([off, off], [0]), ([off, HELD], [0]), need=6), "ok", "ready", None)
+            .get(late, "ok", "racing", None)
+            .sends(("keep-alive", {}, 0, 6))
+            .do("sampled", "racing", None, tick=6)
+            .do("push", "racing", None, samples=[LEFT])
+            .sends(("input", own(6, LEFT), 0, 6))
+        )
+
+    return [
+        whole,
+        framed_racing("frames that a departure overtakes")
+        .get(frames(3, ([off, HELD], [0]), ([LEFT, None], []), lead=1500, need=9), "ok",
+             "racing", None)
+        .do("lead", "racing", None, lead=None)
+        .do("run", "racing", None, inputs=ran(*[[off, off]] * 3, *[[off, HELD]] * 3))
+        .get(dropped(6, need=9), "ok", "racing", None)
+        .sends(("keep-alive", {}, 0, 6))
+        .get(frames(6, ([LEFT, None], []), lead=1500, need=9, received=2), "ok", "racing", None)
+        .do("lead", "racing", None, lead=1500)
+        .do("run", "racing", None, inputs=ran(*[[LEFT, None]] * 3))
+        .do("finish", "reporting", "result", report=alone)
+        .sends(("result", alone, 3, 9))
+        .get(unconfirmed, "ok", "closed:unconfirmed", None)
+        .script,
+        framed_racing("the lead of a frame that has to wait")
+        .get(frames(6, ([LEFT, HELD], []), ([LEFT, None], []), lead=1500, need=12), "ok",
+             "racing", None)
+        .do("lead", "racing", None, lead=None)
+        .get(dropped(9, need=12), "ok", "racing", None)
+        .get(frames(9, ([LEFT, None], []), lead=700, need=12), "ok", "racing", None)
+        .do("lead", "racing", None, lead=700)
+        .script,
+        framed_racing("frames after the departure")
+        .get(dropped(6, need=9), "ok", "racing", None)
+        .get(frames(3, ([off, HELD], [0]), ([LEFT, None], []), lead=1500, need=9), "ok",
+             "racing", None)
+        .do("run", "racing", None,
+            inputs=ran(*[[off, off]] * 3, *[[off, HELD]] * 3, *[[LEFT, None]] * 3))
+        .script,
+        framed_racing("frames that no relay makes")
+        .get(frames(6, ([LEFT, LEFT], [1]), need=9), "conflict", "racing", None)
+        .get(frames(6, ([HELD, HELD], []), ([HELD, off], [1]), need=9), "conflict", "racing",
+             None)
+        .get(frames(0, ([off, off], [0]), ([off, off], []), need=9), "conflict", "racing", None)
+        .get(dropped(3, need=9), "conflict", "racing", None)
+        .get(dropped(7, need=9), "unaligned", "racing", None)
+        .get(dropped(6, need=9), "ok", "racing", None)
+        .get(frames(6, ([LEFT, HELD], []), need=9), "conflict", "racing", None)
+        .get(peer(0, off, need=9), "phase", "racing", None)
+        .script,
+        framed("a first frame filled with something")
+        .get(frames(0, ([HELD, off], [0]), need=3), "conflict", "ready", "ready")
+        .get(frames(0, ([off, off], [0, 1]), need=3), "ok", "ready", None)
+        .script,
+        framed("how far a framed relay can be ahead")
+        .get(frames(0, ([off, off], [0, 1]), need=484), "acknowledgement", "ready", "ready")
+        .get(frames(0, ([off, off], [0, 1]), need=483), "acknowledgement", "ready", "ready")
+        .get(frames(0, ([off, off], [0, 1]), need=480), "ok", "ready", None)
+        # A departure counts all the same: it was too far behind.
+        .get(packet("start", RELAY, {"at": 0}, number=2, received=2, need_tick=600), "ok",
+             "racing", None)
+        .get(dropped(600, slot=0, need=600), "ok", "closed:out:silent", None)
         .script,
         player("another build is refused by the player itself", simulation="b2" * 32)
         .get(r, "ok", "leaving", "refuse")
+        .sends(("refuse", {"why": "simulation"}, 2, 0))
         .get(packet("closed", RELAY, {"verdict": "refused", "why": "simulation"},
                     number=2, received=2), "ok", "closed:refused", None)
         .script,
         player("a pick that was changed on the way is refused", character=4)
         .get(r, "ok", "leaving", "refuse")
+        .sends(("refuse", {"why": "pick"}, 2, 0))
         .script,
+        *(player(f"the lobby said another {what}", place=place | other)
+          .get(r, "ok", "leaving", "refuse")
+          .sends(("refuse", {"why": "assignment"}, 2, 0))
+          .script
+          for what, other in {
+              "persona": {"persona": wide(0xA11CF)}, "profile": {"profile": "test"},
+              "ranking": {"ranked": True}, "delivery": {"delivery": "framed"}}.items()),
         player("the game does not have the course")
         .get(r, "ok", "loading", None)
         .do("refuse", "leaving", "refuse", why="event")
         .script,
         player("messages out of place change nothing")
-        .get(packet("start", RELAY, {"at": 0}, received=1), "phase", "joining", None)
+        .get(packet("start", RELAY, {"at": 0}, received=1), "phase", "joining", "hello")
+        # Its number is still free.
+        .get(r, "ok", "loading", None)
         .script,
         player("what the relay acknowledges has to have been sent")
         .get(packet("race", RELAY, described(), received=2), "acknowledgement", "joining",
@@ -602,6 +1003,25 @@ def player_scripts():
         .get(packet("race", RELAY, described(), received=1, need_tick=3), "acknowledgement",
              "joining", "hello")
         .get(r, "ok", "loading", None)
+        .script,
+        racing("so does the input, and only that")
+        .do("push", "racing", None, samples=[off] * 80)
+        .sends(("input", own(0, *[off] * 64), 0, 0))
+        .get(alive(2, need=195), "acknowledgement", "racing", None)
+        .get(alive(2, need=1), "acknowledgement", "racing", None)
+        .get(alive(2, need=192), "ok", "racing", None)
+        .sends(("input", own(192, *[off] * 16), 0, 0))
+        .get(alive(2, need=240), "ok", "racing", None)
+        .sends()
+        # One that was overtaken.
+        .get(alive(2, need=192), "ok", "racing", None)
+        .sends()
+        .script,
+        racing("an old message with a new acknowledgement")
+        .do("push", "racing", None, samples=[off, off])
+        .sends(("input", own(0, off, off), 0, 0))
+        .get(start | {"need_tick": 6}, "ok", "racing", None)
+        .sends(("keep-alive", {}, 0, 0))
         .script,
         player("another race's packet")
         .get(packet("race", RELAY, described(), received=1, race=b"0123456789abcdeg".hex()),
@@ -616,26 +1036,40 @@ def player_scripts():
              "loading", None)
         .script,
         racing("the player itself is out")
-        .get(packet("dropped", RELAY, {"slot": 0, "tick": 0, "reason": "silent"}, number=3,
-                    received=2), "ok", "closed:out:silent", None)
+        .get(dropped(0, slot=0), "ok", "closed:out:silent", None)
+        .sends(("keep-alive", {}, 0, 0))
+        .script,
+        racing("input of a player that is out")
+        .get(peer(0, off, off), "ok", "racing", None)
+        .get(dropped(3), "conflict", "racing", None)
+        .get(dropped(9), "ok", "racing", None)
+        .get(peer(6, off, off), "conflict", "racing", None)
+        .get(peer(6, off), "ok", "racing", None)
         .script,
         racing("the player leaves, and the first answer is lost")
         .do("quit", "leaving", "quit")
         .wait(700, "leaving", "quit")
-        .get(packet("dropped", RELAY, {"slot": 0, "tick": 0, "reason": "quit"}, number=3,
-                    received=3), "ok", "closed:out:quit", None)
+        .get(packet("dropped", RELAY, quit_0 | {"slot": 0}, number=3, received=3), "ok",
+             "closed:out:quit", None)
         .script,
         racing("a report the race can't have")
         .do("finish", "racing", None, result="report",
             report=ended(0, standing("riding"), standing("riding")))
         .do("finish", "racing", None, result="report",
-            report=ended(0, standing("finished", 1), standing("finished", 1),
-                         standing("finished", 1)))
+            report=ended(0, standing("finished", 1), standing("finished", 1), h=7))
         .do("finish", "racing", None, result="report",
             report=ended(3, standing("finished", 1), standing("finished", 1)))
+        .get(packet("dropped", RELAY, quit_0, number=3, received=2), "ok", "racing", None)
+        # Nothing ran, so the race is still the loaded one.
+        .do("finish", "racing", None, result="report",
+            report=ended(0, standing("riding"), standing("quit")))
+        .do("finish", "reporting", "result",
+            report=ended(0, standing("riding"), standing("quit"), h=7))
         .script,
         player("nothing is heard for 10 seconds")
         .wait(9_900, "joining", "hello")
+        .get(packet("start", RELAY, {"at": 0}, received=1), "phase", "joining", None,
+             at=9_999)
         .wait(10_000, "closed:link-lost", None)
         .script,
     ]
@@ -661,8 +1095,9 @@ def relay_scripts():
                 .get(packet("keep-alive", 0, received=2), "ok", "racing", [None, "start"])
                 .get(packet("keep-alive", 1, received=2), "ok", "racing", [None, None]))
 
-    def input(slot, received=2, first_tick=0, n=2, **fields):
-        return packet("input", slot, {"first_tick": first_tick, "samples": neutral[:n]},
+    def input(slot, received=2, first_tick=0, n=2, samples=None, **fields):
+        return packet("input", slot, {"first_tick": first_tick,
+                                      "samples": samples or neutral[:n]},
                       received=received, **fields)
 
     def raced(name):
@@ -676,6 +1111,24 @@ def relay_scripts():
     def closed(verdict):
         return f"closed:{verdict}"
 
+    def state(slot, ticks, h, need=60):
+        return packet("state-hash", slot, {"ticks": ticks, "hash": wide(h)}, received=2,
+                      need_tick=need)
+
+    def sixty(name):
+        """As raced(), for 60 ticks."""
+        off = [pad()] * 20
+        return (racing(name)
+                .get(input(0, samples=off), "ok", "racing", [None, None], at=2_400)
+                .get(input(1, samples=off, need_tick=60), "ok", "racing", [None, None]))
+
+    def report_60(slot, h=99):
+        m = ended(60, standing("finished", 5, 100), standing("finished", 5, 200), h=h)
+        return packet("result", slot, m, number=3, received=2, need_tick=60)
+
+    def peer(slot, first_tick, *samples):
+        return {"slot": slot, "first_tick": first_tick, "samples": list(samples)}
+
     def say_closed(slot, received=3):
         return packet("keep-alive", slot, received=received, need_tick=6)
 
@@ -684,6 +1137,38 @@ def relay_scripts():
     other = ended(6, standing("finished", 5, 100), standing("finished", 5, 201))
     alone = ended(6, standing("riding", 0, 100), standing("quit"))
     return [
+        relay("a race from the first packet to the last")
+        .get(h0, "ok", "joining", [None, None])
+        .sends((0, "keep-alive", {}, 0, 0))
+        .get(h1, "ok", "loading", ["race", "race"])
+        .sends((0, "race", described(), 1, 0), (1, "race", described(), 1, 0))
+        .get(ready(0), "ok", "loading", [None, "race"])
+        .sends((0, "keep-alive", {}, 0, 0), (1, "race", described(), 1, 0))
+        # Tick 0 is 2 seconds later.
+        .get(ready(1), "ok", "racing", ["start", "start"])
+        .sends((0, "start", {"at": 2_400_000}, 2, 0), (1, "start", {"at": 2_400_000}, 2, 0))
+        .get(packet("keep-alive", 0, received=2), "ok", "racing", [None, "start"])
+        .sends((1, "start", {"at": 2_400_000}, 2, 0))
+        .get(input(1, samples=[LEFT, LEFT]), "ok", "racing", [None, None])
+        .sends((0, "peer-input", peer(1, 0, LEFT, LEFT), 0, 0))
+        .get(input(0, samples=[HELD, pad()], need_tick=3), "ok", "racing", [None, None])
+        .sends((0, "peer-input", peer(1, 3, LEFT), 0, 6),
+               (1, "peer-input", peer(0, 0, HELD, pad()), 0, 6))
+        .get(report(0, both), "ok", "reporting", [None, None], at=2_500)
+        .get(report(1, both), "ok", closed("agreed"), ["closed", "closed"])
+        .sends(*((slot, "closed", {"verdict": "agreed"}, 3, 6) for slot in (0, 1)))
+        .script,
+        raced("a player reports, and its last input comes after that")
+        .get(input(1, first_tick=6, n=1, need_tick=6), "ok", "racing", [None, None])
+        .get(packet("result", 0, ended(9, *both["standings"]), number=3, received=2,
+                    need_tick=9), "ok", "reporting", [None, None])
+        .get(packet("result", 1, ended(9, *both["standings"]), number=3, received=2,
+                    need_tick=6), "report", "reporting", [None, None])
+        .get(input(0, first_tick=6, n=1, need_tick=9), "ok", "reporting", [None, None])
+        .sends((1, "peer-input", peer(0, 6, pad()), 0, 9))
+        .get(packet("result", 1, ended(9, *both["standings"]), number=3, received=2,
+                    need_tick=9), "ok", closed("agreed"), ["closed", "closed"])
+        .script,
         raced("two finishes on the same tick, and the last packets are lost")
         .get(report(0, both), "ok", "reporting", [None, None])
         .get(report(0, both), "ok", "reporting", [None, None])
@@ -715,14 +1200,26 @@ def relay_scripts():
         .get(packet("player-data", 1, {"slot": 1, "piece": 1, "bytes": BLOCK[:PIECE].hex()},
                     number=2), "conflict", "joining", [None, None])
         .get(packet("player-data", 1, {"slot": 0, "piece": 0, "bytes": BLOCK[:PIECE].hex()},
-                    number=3), "address", "joining", [None, None])
+                    number=2), "address", "joining", [None, None])
         .get(packet("player-data", 1, {"slot": 1, "piece": 0, "bytes": BLOCK[:PIECE].hex()},
-                    number=4), "ok", "joining", [None, None])
+                    number=2), "ok", "joining", [None, None])
         .get(packet("player-data", 1, {"slot": 1, "piece": 1,
                                        "bytes": BLOCK[PIECE:2 * PIECE].hex()},
-                    number=5), "ok", "joining", [None, None])
+                    number=3), "ok", "joining", [None, None])
         .get(packet("player-data", 1, {"slot": 1, "piece": 2, "bytes": BLOCK[2 * PIECE:].hex()},
-                    number=6), "ok", closed("refused"), ["closed", "closed"])
+                    number=4), "ok", closed("refused"), ["closed", "closed"])
+        .script,
+        relay("a preset that nobody defined")
+        .get(h0, "ok", "joining", [None, None])
+        .get(packet("hello", 1, hello(7, {"preset": 1})), "ok", closed("refused"),
+             ["closed", "closed"])
+        .sends(*((slot, "closed", {"verdict": "refused", "why": "pick"}, 1, 0)
+                 for slot in (0, 1)))
+        .script,
+        relay("data that the pick doesn't have")
+        .get(h0, "ok", "joining", [None, None])
+        .get(packet("player-data", 0, {"slot": 0, "piece": 0, "bytes": BLOCK[:PIECE].hex()},
+                    number=2), "phase", "joining", [None, None])
         .script,
         loading("a player refuses")
         .get(packet("refuse", 1, {"why": "event"}, number=2, received=1), "ok",
@@ -732,14 +1229,25 @@ def relay_scripts():
         .get(ready(0), "ok", "loading", [None, "race"])
         .get(ready(1, opening=8), "ok", closed("refused"), ["closed", "closed"])
         .script,
-        loading("ready for another race")
-        .get(ready(0, m=described(course=6)), "conflict", "loading", [None, "race"])
+        loading("ready for another race, and then for this one")
+        .get(ready(0, m=described(course=6)), "conflict", "loading", ["race", "race"])
+        .get(ready(0, m=described(course=6)), "conflict", "loading", ["race", "race"])
+        .get(ready(0), "ok", "loading", [None, "race"])
+        .get(ready(0, number=3), "phase", "loading", [None, "race"])
+        .script,
+        loading("ready before the race can have come")
+        .get(ready(0, received=0), "acknowledgement", "loading", ["race", "race"])
+        .get(ready(0), "ok", "loading", [None, "race"])
         .script,
         loading("a player leaves before the start")
         .get(packet("quit", 0, number=2, received=1), "ok", closed("left"), ["closed", "race"])
         .script,
         raced("a player leaves in the race")
         .get(quit_1, "ok", "reporting", ["dropped", "dropped"])
+        # Who stays still needs the last input of who went.
+        .sends((0, "dropped", {"slot": 1, "tick": 6, "reason": "quit"}, 3, 6),
+               (0, "peer-input", peer(1, 0, pad(), pad()), 0, 6),
+               (1, "dropped", {"slot": 1, "tick": 6, "reason": "quit"}, 3, 6))
         .get(report(0, alone, received=3), "ok", closed("unconfirmed"), ["closed", "dropped"])
         .script,
         raced("leaving after the report changes nothing")
@@ -768,16 +1276,39 @@ def relay_scripts():
         raced("reports the race can't have")
         .get(report(0, ended(6, standing("finished", 5), standing("quit"))), "report",
              "racing", [None, None])
-        .get(report(0, ended(6, standing("finished", 5), standing("riding")), number=4),
+        .get(report(0, ended(6, standing("finished", 5), standing("riding"))),
              "report", "racing", [None, None])
-        .get(report(0, ended(9, standing("finished", 5), standing("finished", 5)), number=5),
+        .get(report(0, ended(9, standing("finished", 5), standing("finished", 5))),
              "report", "racing", [None, None])
+        .script,
+        racing("a race that ends before it begins")
+        .get(report(0, ended(0, standing("finished", 5), standing("finished", 5), h=7)) | {
+            "need_tick": 0}, "report", "racing", [None, None])
+        .get(quit_1 | {"need_tick": 0}, "ok", "reporting", ["dropped", "dropped"])
+        .get(report(0, ended(0, standing("riding"), standing("quit"), h=7), received=3) | {
+            "need_tick": 0}, "ok", closed("unconfirmed"), ["closed", "dropped"])
+        .script,
+        racing("an end before the beginning that isn't as it was loaded")
+        .get(quit_1 | {"need_tick": 0}, "ok", "reporting", ["dropped", "dropped"])
+        .get(report(0, ended(0, standing("riding"), standing("quit"), h=8), received=3) | {
+            "need_tick": 0}, "ok", closed("disputed"), ["closed", "dropped"])
         .script,
         raced("input stops for just under 2 seconds")
         .get(input(0, first_tick=6, n=2), "ok", "racing", [None, None])
         .wait(4_499, "racing", [None, None])
         .get(input(1, first_tick=6, n=2, need_tick=12), "ok", "racing", [None, None], at=4_499)
         .wait(4_550, "racing", [None, None])
+        .script,
+        raced("input comes again after exactly 2 seconds")
+        .get(input(0, first_tick=6, n=2), "ok", "racing", [None, None])
+        .get(input(1, first_tick=6, n=2, need_tick=12), "ok", "racing", [None, None], at=4_500)
+        .script,
+        racing("both stop for 2 seconds at once")
+        .get(input(0), "ok", "racing", [None, None])
+        .get(input(1), "ok", "racing", [None, None])
+        # What came before tick 0 counts from tick 0 on.
+        .wait(4_399, "racing", [None, None])
+        .wait(4_400, closed("no-result"), ["dropped", "dropped"])
         .script,
         raced("input stops for 2 seconds")
         .get(input(0, first_tick=6, n=2), "ok", "racing", [None, None])
@@ -795,15 +1326,58 @@ def relay_scripts():
         .get(ready(0), "ok", "loading", [None, "race"])
         .get(input(0, received=1), "phase", "loading", [None, "race"])
         .script,
-        raced("the hashes differ on the way")
-        .get(packet("state-hash", 0, {"ticks": 60, "hash": wide(1)}, received=2, need_tick=6),
-             "too-far-ahead", "racing", [None, None])
-        .get(packet("state-hash", 0, {"ticks": 0, "hash": wide(1)}, received=2, need_tick=6),
-             "ok", "racing", [None, None])
-        .get(packet("state-hash", 1, {"ticks": 0, "hash": wide(2)}, received=2, need_tick=6),
-             "ok", "racing", [None, None])
-        .get(report(0, both), "ok", "reporting", [None, None])
-        .get(report(1, both), "ok", closed("disputed"), ["closed", "closed"])
+        sixty("the hashes differ on the way, and the reports don't")
+        .get(state(0, 120, 1), "too-far-ahead", "racing", [None, None])
+        .get(state(0, 59, 1), "too-far-ahead", "racing", [None, None])
+        .get(state(0, 60, 99), "ok", "racing", [None, None])
+        .get(state(1, 60, 98), "ok", "racing", [None, None])
+        .get(report_60(0), "ok", "reporting", [None, None])
+        .get(report_60(1), "ok", closed("disputed"), ["closed", "closed"])
+        .script,
+        sixty("the hashes are the same, and the reports have another for that tick")
+        .get(state(0, 60, 98), "ok", "racing", [None, None])
+        .get(state(1, 60, 98), "ok", "racing", [None, None])
+        .get(report_60(0), "ok", "reporting", [None, None])
+        .get(report_60(1), "ok", closed("disputed"), ["closed", "closed"])
+        .script,
+        sixty("a hash that comes after a report, but in time")
+        .get(report_60(0), "ok", "reporting", [None, None])
+        .get(state(1, 60, 98), "ok", "reporting", [None, None])
+        .get(report_60(1), "ok", closed("disputed"), ["closed", "closed"])
+        .script,
+        sixty("a hash that comes after the verdict")
+        .get(report_60(0), "ok", "reporting", [None, None])
+        .get(report_60(1), "ok", closed("agreed"), ["closed", "closed"])
+        .get(state(1, 60, 98), "ok", closed("agreed"), ["closed", "closed"])
+        .script,
+        sixty("a hash of the loaded race that isn't the one it was ready with")
+        .get(state(0, 0, 8), "ok", "racing", [None, None])
+        .get(report_60(0), "ok", "reporting", [None, None])
+        .get(report_60(1), "ok", closed("disputed"), ["closed", "closed"])
+        .script,
+        sixty("what the relay acknowledges has been sent to this player")
+        .get(say_closed(0) | {"received": 2, "need_tick": 63}, "acknowledgement", "racing",
+             [None, None])
+        .get(say_closed(0) | {"received": 2, "need_tick": 59}, "acknowledgement", "racing",
+             [None, None])
+        .get(say_closed(0) | {"received": 2, "need_tick": 60}, "ok", "racing", [None, None])
+        .script,
+        racing("what didn't fit in a packet isn't sent yet")
+        .get(input(0), "ok", "racing", [None, None], at=2_400)
+        .get(input(1, samples=[pad()] * 64), "ok", "racing", [None, None], at=3_000)
+        .get(input(1, first_tick=192, samples=[pad()] * 16), "ok", "racing", [None, None],
+             at=3_400)
+        .sends((0, "peer-input", peer(1, 0, *[pad()] * 64), 0, 6),
+               (1, "peer-input", peer(0, 0, pad(), pad()), 0, 240))
+        .get(say_closed(0, received=2) | {"need_tick": 240}, "acknowledgement", "racing",
+             [None, None])
+        .get(say_closed(0, received=2) | {"need_tick": 192}, "ok", "racing", [None, None])
+        .sends((0, "peer-input", peer(1, 192, *[pad()] * 16), 0, 6),
+               (1, "peer-input", peer(0, 0, pad(), pad()), 0, 240))
+        .get(say_closed(0, received=2) | {"need_tick": 240}, "ok", "racing", [None, None])
+        .script,
+        loading("an old packet with a new acknowledgement")
+        .get(h0 | {"received": 1}, "ok", "loading", [None, "race"])
         .script,
     ]
 
@@ -837,20 +1411,30 @@ def text(value):
     return "{\n" + ",\n".join(parts) + "\n}\n"
 
 
+def manifest(texts):
+    """What both ends of a draft have to have the same of."""
+    files = {name: wide(fnv(text.encode())) for name, text in sorted(texts.items())}
+    whole = "".join(f"{name} {h}\n" for name, h in files.items())
+    return {"hash": "fnv1a64", "revision": wide(fnv(whole.encode())), "files": files}
+
+
 def main():
     check = sys.argv[1:] == ["--check"]
     if sys.argv[1:] and not check:
         sys.exit(__doc__)
     made = {"packets": packets, "input": inputs, "hashes": hashes, "lobby": lobby,
-            "sessions": sessions}
+            "times": times, "sessions": sessions}
+    texts = {f"{name}.json": text({"version": VERSION} | make()) for name, make in made.items()}
+    document = OUT.parent / "README.md"
+    files = texts | {document.name: document.read_text()}
+    texts["manifest.json"] = json.dumps({"version": VERSION} | manifest(files), indent=1) + "\n"
     stale = []
-    for name, make in made.items():
-        path = OUT / f"{name}.json"
-        new = text({"version": VERSION} | make())
+    for name, new in texts.items():
+        path = OUT / name
         if not check:
             path.write_text(new)
         elif not path.exists() or path.read_text() != new:
-            stale.append(path.name)
+            stale.append(name)
     if stale:
         sys.exit("not what fixtures.py writes: " + ", ".join(stale))
 
