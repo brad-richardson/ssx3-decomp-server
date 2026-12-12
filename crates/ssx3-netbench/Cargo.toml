@@ -1,0 +1,7 @@
+[package]
+name = "ssx3-netbench"
+description = "A bench for the race link: a UDP proxy that adds seeded delay, jitter, loss and cuts in front of the relay, and a runner that starts two games behind it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
