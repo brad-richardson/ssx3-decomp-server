@@ -9,9 +9,41 @@ Fan project, not affiliated with or endorsed by Electronic Arts.
 
 The server side of online play for the SSX 3 decomp: lobby and matchmaking, an input relay ticking at 120 Hz, and experiments with hardening the race netcode. The client side lives in the decomp itself, behind a host and port setting; see [ssx3-decomp#196](https://github.com/andersfischernielsen/ssx3-decomp/issues/196) for the discussion that split the two.
 
-## Status
+## What's here
 
-Empty for now. Code lands here as the experiments do.
+- `crates/ssx3-lobby`: the lobby server. Login, the part of the buddy service the game needs, quick-match pairing, and a UDP relay that carries the race link between two paired players. It also has an optional 120 Hz state-sync service, off by default, that the decomp doesn't use.
+- `crates/ssx3-lobby-proto`: the wire format the server and its tests share.
+
+Everything is kept in memory. Names are throwaway, and the game's password field is accepted and ignored.
+
+The relay forwards the game's own packets as they come. The 120 Hz input tick isn't here yet.
+
+## Running it locally
+
+```sh
+cp crates/ssx3-lobby/lobby.example.toml lobby.toml
+cargo run --release -p ssx3-lobby -- lobby.toml
+```
+
+The example config listens on 127.0.0.1 only: TCP 11000 (directory), 10901 (game), 13505 (buddy) and 8080 (health check), plus one UDP port per racing pair from 3658 up.
+
+The decomp needs its online setting to reach it. That is still a prototype and not in the decomp's main branch; in a build that has it:
+
+```sh
+SSX3_ONLINE=127.0.0.1:11000 cargo run --profile game -p ssx3 --bin ssx3
+```
+
+Keep it local. Never point the game or this server at EA's or anyone else's servers.
+
+## Tests
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The fixtures in `crates/ssx3-lobby/tests/data` are my own captures of the game talking to my own test server, with addresses remapped to 192.0.2.0/24 and passwords scrubbed. They hold protocol messages only.
 
 ## No game data
 
@@ -20,3 +52,5 @@ This repository never contains game data, disc images, or code or assets generat
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The lobby started out in my older [ssx3-120](https://github.com/brad-richardson/ssx3-120) repo, dual-licensed `GPL-3.0-or-later OR MIT`. It's used here under the MIT option.

@@ -1,0 +1,20 @@
+[package]
+name = "ssx3-lobby"
+description = "A lobby server for SSX 3's online mode: login, the buddy subset, quick-match pairing and a UDP relay for the race link."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ssx3-lobby-proto = { path = "../ssx3-lobby-proto" }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+hex = "0.4"
+
+[dev-dependencies]
+serde_json = "1"
