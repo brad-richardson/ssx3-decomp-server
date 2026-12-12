@@ -15,8 +15,9 @@ For playing on one machine you don't need any of this; see "Running it locally" 
 | `scripts/deploy-lobby.sh` | Installs or updates the server on a host over ssh, then checks that it answers. |
 | `scripts/rollback-lobby.sh` | Goes back to the binary and config that the last deploy replaced. |
 | `scripts/harden-host.sh` | Key-only ssh and automatic security updates. The `oci/` host already has this. |
-| `scripts/retry-instance.sh` | Keeps trying to create the `oci/` instance when the cloud is full. |
+| `scripts/retry-instance.sh` | Keeps trying to create the `oci/` instance when the cloud is full. It never changes or replaces one. |
 | `scripts/backup-state.sh` | Copies the OpenTofu state somewhere safe. |
+| `tests/` | Checks for the scripts that need no host and no cloud account. |
 
 The server keeps everything in memory, so there is no player data to back up. A restart drops everyone.
 

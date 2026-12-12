@@ -21,4 +21,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: shellcheck -x -P SCRIPTDIR -e SC2119 deploy/scripts/*.sh
+      - run: shellcheck -x -P SCRIPTDIR -e SC2119 deploy/scripts/*.sh deploy/tests/*.sh
+      - run: deploy/tests/retry-instance.sh
