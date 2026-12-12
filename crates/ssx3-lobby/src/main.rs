@@ -629,6 +629,9 @@ struct GameSession {
     reported_addr: String,
     login_stamp: String,
     waiter_since: Option<Instant>,
+    /// The Ranked Game choice sent with the waiter's latest search (see
+    /// `qmfp_ranked`). Only waiters with the same choice are paired.
+    ranked: bool,
     session: Option<String>,
     last_active: Instant,
     writer: GameWriter,
@@ -1263,6 +1266,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             reported_addr,
                             login_stamp: stamp.clone(),
                             waiter_since: None,
+                            ranked: true,
                             session: None,
                             last_active: Instant::now(),
                             writer: wr.clone(),
@@ -1405,6 +1409,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                                 q.push_back(me.clone());
                                 if let Some(g) = games.get_mut(&me) {
                                     g.waiter_since = Some(Instant::now());
+                                    g.ranked = qmfp_ranked(msg.get("QMFP"));
                                 }
                             }
                         } else if kind == "*" {
@@ -1775,14 +1780,12 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
         // Pick the first eligible pair behind a blocked head
         // instead of stalling the queue. Blocked waiters keep their places
         // and retry on the next quik; dead sessions are dropped.
-        let views: Vec<(String, Option<IpAddr>)> = q
+        let views: Vec<(String, Option<IpAddr>, bool)> = q
             .iter()
             .map(|name| {
-                let ip = games
-                    .get(name)
-                    .filter(|g| g.session.is_none())
-                    .map(|g| g.peer.ip());
-                (name.clone(), ip)
+                let g = games.get(name);
+                let ip = g.filter(|g| g.session.is_none()).map(|g| g.peer.ip());
+                (name.clone(), ip, g.is_none_or(|g| g.ranked))
             })
             .collect();
         let pair_ips: Vec<(IpAddr, IpAddr)> = state
@@ -2167,14 +2170,24 @@ fn count_pairs_on_ip(pairs: &HashMap<String, Pair>, ip: IpAddr) -> usize {
         .count()
 }
 
+/// Whether a quick-match search asks for a ranked game. The game sends the
+/// Ranked Game switch as the first comma field of `QMFP`: `1` when on (the
+/// default), empty when switched off. A search without the key counts as
+/// ranked, the game's default.
+fn qmfp_ranked(qmfp: Option<&str>) -> bool {
+    qmfp.is_none_or(|v| !v.split(',').next().unwrap_or("").trim().is_empty())
+}
+
 /// First eligible pair behind a blocked head (pure,
 /// unit-tested). `waiters` is the queue in order with each waiter's member
-/// IP (`None` = dead session); `pair_ips` lists existing pairs' member IPs.
+/// IP (`None` = dead session) and ranked choice; only waiters with the same
+/// choice pair, because a ranked and an unranked game set up different races
+/// and desync. `pair_ips` lists existing pairs' member IPs.
 /// Returns the two names in queue order plus dead names to drop. Blocked
 /// waiters are skipped in place (they retry on the next quik); when no pair
 /// is eligible the queue is left untouched apart from dead pruning.
 fn pick_pair(
-    waiters: &[(String, Option<IpAddr>)],
+    waiters: &[(String, Option<IpAddr>, bool)],
     pair_ips: &[(IpAddr, IpAddr)],
     max_pairs: usize,
     egress_capped: bool,
@@ -2182,8 +2195,8 @@ fn pick_pair(
 ) -> (Option<(String, String)>, Vec<String>) {
     let dead: Vec<String> = waiters
         .iter()
-        .filter(|(_, ip)| ip.is_none())
-        .map(|(n, _)| n.clone())
+        .filter(|(_, ip, _)| ip.is_none())
+        .map(|(n, _, _)| n.clone())
         .collect();
     if pair_ips.len() >= max_pairs || egress_capped {
         return (None, dead);
@@ -2205,6 +2218,9 @@ fn pick_pair(
             let Some(b) = waiters[j].1 else {
                 continue;
             };
+            if waiters[j].2 != waiters[i].2 {
+                continue;
+            }
             if on_ip(b) >= max_pairs_per_ip {
                 continue;
             }
@@ -2647,6 +2663,52 @@ mod tests {
         assert!(r.pairs.is_empty());
     }
 
+    /// End to end: a Ranked-off search never pairs with a ranked one; each
+    /// waits until a like opponent searches.
+    #[tokio::test]
+    async fn quick_match_pairs_only_like_ranked_choice() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut r1, _b1) = login(&state, lp, gp, bp, "rk1").await;
+        let (mut u1, _b2) = login(&state, lp, gp, bp, "un1").await;
+        let (mut r2, _b3) = login(&state, lp, gp, bp, "rk2").await;
+        let (mut u2, _b4) = login(&state, lp, gp, bp, "un2").await;
+        let ranked = [("KIND", "DeathRace"), ("QMFP", "1,1,1,1,1")];
+        let unranked = [("KIND", "DeathRace"), ("QMFP", ",1,1,1,1")];
+        async fn quiet(g: &mut Script) -> bool {
+            tokio::time::timeout(Duration::from_millis(300), g.recv())
+                .await
+                .is_err()
+        }
+        r1.send(types::QUIK, &ranked).await;
+        let e = r1.recv().await;
+        r1.expect(&e, "quik");
+        u1.send(types::QUIK, &unranked).await;
+        let e = u1.recv().await;
+        u1.expect(&e, "quik");
+        assert!(quiet(&mut r1).await, "ranked must not pair with unranked");
+        assert!(quiet(&mut u1).await, "unranked must not pair with ranked");
+        // A like opponent for the unranked waiter arrives: they pair, and
+        // the ranked waiter keeps waiting.
+        u2.send(types::QUIK, &unranked).await;
+        let e = u2.recv().await;
+        u2.expect(&e, "quik");
+        let s1 = u1.recv().await;
+        u1.expect(&s1, "+ses");
+        let s2 = u2.recv().await;
+        u2.expect(&s2, "+ses");
+        assert_eq!(s1.get("OPPO"), Some("un2"));
+        assert!(quiet(&mut r1).await, "the ranked waiter is still waiting");
+        // And a ranked opponent pairs with the ranked waiter.
+        r2.send(types::QUIK, &ranked).await;
+        let e = r2.recv().await;
+        r2.expect(&e, "quik");
+        let s1 = r1.recv().await;
+        r1.expect(&s1, "+ses");
+        let s2 = r2.recv().await;
+        r2.expect(&s2, "+ses");
+        assert_eq!(s1.get("OPPO"), Some("rk2"));
+    }
+
     async fn enroll(sock: &tokio::net::UdpSocket, relay: &str, role: u8, token: &str) -> [u8; 8] {
         let mut hello = relay::REG_MAGIC.to_vec();
         hello.push(role);
@@ -3079,20 +3141,26 @@ mod tests {
         let c: IpAddr = "192.0.2.3".parse().unwrap();
         // One pair already on a's IP with cap 1: a1/a2 blocked, b1/c1 pair.
         let w = vec![
-            ("a1".to_string(), Some(a)),
-            ("a2".to_string(), Some(a)),
-            ("b1".to_string(), Some(b)),
-            ("c1".to_string(), Some(c)),
+            ("a1".to_string(), Some(a), true),
+            ("a2".to_string(), Some(a), true),
+            ("b1".to_string(), Some(b), true),
+            ("c1".to_string(), Some(c), true),
         ];
         let (pick, dead) = pick_pair(&w, &[(a, a)], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         assert!(dead.is_empty());
         // Eligible head pairs first.
-        let w = vec![("b1".to_string(), Some(b)), ("c1".to_string(), Some(c))];
+        let w = vec![
+            ("b1".to_string(), Some(b), true),
+            ("c1".to_string(), Some(c), true),
+        ];
         let (pick, _) = pick_pair(&w, &[], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         // Global ceilings block everybody but still report the dead.
-        let w = vec![("gone".to_string(), None), ("b1".to_string(), Some(b))];
+        let w = vec![
+            ("gone".to_string(), None, true),
+            ("b1".to_string(), Some(b), true),
+        ];
         let (pick, dead) = pick_pair(&w, &[], 0, false, 1);
         assert_eq!(pick, None);
         assert_eq!(dead, vec!["gone".to_string()]);
@@ -3100,18 +3168,56 @@ mod tests {
         assert_eq!(pick, None);
         // Dead sessions are pruned while the live pair behind them is picked.
         let w = vec![
-            ("gone".to_string(), None),
-            ("b1".to_string(), Some(b)),
-            ("c1".to_string(), Some(c)),
+            ("gone".to_string(), None, true),
+            ("b1".to_string(), Some(b), true),
+            ("c1".to_string(), Some(c), true),
         ];
         let (pick, dead) = pick_pair(&w, &[], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         assert_eq!(dead, vec!["gone".to_string()]);
         // Everyone capped: no pick, nothing pruned.
-        let w = vec![("a1".to_string(), Some(a)), ("a2".to_string(), Some(a))];
+        let w = vec![
+            ("a1".to_string(), Some(a), true),
+            ("a2".to_string(), Some(a), true),
+        ];
         let (pick, dead) = pick_pair(&w, &[(a, a)], 98, false, 1);
         assert_eq!(pick, None);
         assert!(dead.is_empty());
+    }
+
+    /// A ranked and an unranked waiter are never paired: the two games set
+    /// up different races (ranked gets no CPU riders) and desync.
+    #[test]
+    fn pick_pair_matches_ranked_choice() {
+        let ip = |n: u8| -> IpAddr { format!("192.0.2.{n}").parse().unwrap() };
+        let w = |name: &str, n: u8, ranked: bool| (name.to_string(), Some(ip(n)), ranked);
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        // Mixed waiters alone never pair, in either order.
+        let (pick, _) = pick_pair(&[w("r", 1, true), w("u", 2, false)], &[], 98, false, 1);
+        assert_eq!(pick, None);
+        let (pick, _) = pick_pair(&[w("u", 1, false), w("r", 2, true)], &[], 98, false, 1);
+        assert_eq!(pick, None);
+        // Same choice pairs, ranked and unranked.
+        let (pick, _) = pick_pair(&[w("r1", 1, true), w("r2", 2, true)], &[], 98, false, 1);
+        assert_eq!(pick, pair("r1", "r2"));
+        let (pick, _) = pick_pair(&[w("u1", 1, false), w("u2", 2, false)], &[], 98, false, 1);
+        assert_eq!(pick, pair("u1", "u2"));
+        // A mismatched head is skipped in place for the first like waiter.
+        let q = [w("r1", 1, true), w("u1", 2, false), w("u2", 3, false)];
+        let (pick, _) = pick_pair(&q, &[], 98, false, 1);
+        assert_eq!(pick, pair("u1", "u2"));
+        let q = [w("u1", 1, false), w("r1", 2, true), w("r2", 3, true)];
+        let (pick, _) = pick_pair(&q, &[], 98, false, 1);
+        assert_eq!(pick, pair("r1", "r2"));
+    }
+
+    /// The ranked choice is the first `QMFP` field: `1` on, empty off.
+    #[test]
+    fn qmfp_first_field_is_the_ranked_choice() {
+        assert!(qmfp_ranked(Some("1,1,1,1,1")));
+        assert!(!qmfp_ranked(Some(",1,1,1,1")));
+        assert!(!qmfp_ranked(Some("")));
+        assert!(qmfp_ranked(None));
     }
 
     /// Health endpoint: 200 + 429 + HEAD-no-body + 404.
