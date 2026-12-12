@@ -332,23 +332,33 @@ mod tests {
         [&b"O5PK"[..], &n.to_le_bytes()].concat()
     }
 
-    /// The numbers of the packets that arrive at `s`, until none comes for 300 ms.
-    fn arrivals(s: &UdpSocket) -> Vec<u32> {
-        s.set_read_timeout(Some(Duration::from_millis(300)))
-            .unwrap();
+    /// The numbers of the packets that reached `to` since the last call. A marker follows them
+    /// from `from`, and what arrives is read until it comes. Nothing overtakes here, so no
+    /// packet is still on its way then. A lost marker is sent again.
+    fn arrivals(from: &UdpSocket, to: &UdpSocket, marker: u32) -> Vec<u32> {
+        let wait = Some(Duration::from_millis(50));
+        to.set_read_timeout(wait).unwrap();
+        let end = [&b"done"[..], &marker.to_le_bytes()].concat();
         let (mut got, mut buf) = (Vec::new(), [0u8; 64]);
-        while let Ok(n) = s.recv(&mut buf) {
-            if n == 8 {
-                got.push(u32::from_le_bytes(buf[4..8].try_into().unwrap()));
+        for _ in 0..200 {
+            from.send(&end).unwrap();
+            while let Ok(n) = to.recv(&mut buf) {
+                if buf[..n] == end {
+                    return got;
+                }
+                if buf.starts_with(b"O5PK") {
+                    got.push(u32::from_le_bytes(buf[4..8].try_into().unwrap()));
+                }
             }
         }
-        got
+        panic!("marker {marker} never came");
     }
 
     #[test]
     fn the_same_seed_gives_the_same_drop_list() {
         let race = |pause: u64| {
             let (proxy, a, b) = start("loss=10,seed=3");
+            let (mut at_a, mut at_b) = (Vec::new(), Vec::new());
             for n in 0..300 {
                 a.send(&packet(n)).unwrap();
                 b.send(&packet(n)).unwrap();
@@ -357,25 +367,30 @@ mod tests {
                     a.send(b"O5KA").unwrap();
                 }
                 std::thread::sleep(Duration::from_micros(200 * pause));
+                // Read often: a socket that is full drops datagrams of its own.
+                if n % 20 == 19 {
+                    at_b.extend(arrivals(&a, &b, n));
+                    at_a.extend(arrivals(&b, &a, n));
+                }
             }
-            let got = arrivals(&b);
-            let ways = proxy.finish().ways;
-            (got, ways.map(|way| way[GAME].clone()))
+            let ways = proxy.finish().ways.map(|way| way[GAME].clone());
+            for (count, got) in ways.iter().zip([at_b, at_a]) {
+                assert_eq!(count.sent, 300);
+                assert!(!count.lost.is_empty());
+                let mut through: Vec<u32> = (0..300).collect();
+                through.retain(|n| !count.lost.contains(n));
+                assert_eq!(got, through, "the list is what really got lost");
+            }
+            ways
         };
-        let ((got, ways), (_, again)) = (race(1), race(2));
-        assert_eq!(ways, again);
-        let [count, other] = ways;
-        assert_ne!(count.lost, other.lost, "each way has its own list");
-        assert_eq!(count.sent, 300);
-        assert!(!count.lost.is_empty());
-        let mut through: Vec<u32> = (0..300).collect();
-        through.retain(|n| !count.lost.contains(n));
-        assert_eq!(got, through, "the list is what really got lost");
+        let ways = race(1);
+        assert_eq!(ways, race(2));
+        assert_ne!(ways[0].lost, ways[1].lost, "each way has its own list");
     }
 
     #[test]
     fn a_round_trip_takes_the_added_time_once() {
-        let (proxy, a, b) = start("lat=100");
+        let (proxy, a, b) = start("lat=2000");
         let mut buf = [0u8; 64];
         let from = Instant::now();
         a.send(&packet(0)).unwrap();
@@ -385,8 +400,9 @@ mod tests {
         a.recv(&mut buf).unwrap();
         let both = from.elapsed();
         let ms = |d: Duration| d.as_millis();
-        assert!((50..80).contains(&ms(one_way)), "{one_way:?}");
-        assert!((100..140).contains(&ms(both)), "{both:?}");
+        // Added twice, it would be 2000 and 4000. The room in between is for a busy machine.
+        assert!((1000..2000).contains(&ms(one_way)), "{one_way:?}");
+        assert!((2000..4000).contains(&ms(both)), "{both:?}");
         let report = proxy.finish();
         assert_eq!(report.refused, 0);
         assert_eq!(report.drops(), "");
@@ -394,25 +410,32 @@ mod tests {
 
     #[test]
     fn the_cut_stops_both_ways_and_ends() {
-        let (proxy, a, b) = start("cut=200,cutat=0.1");
-        for n in 0..20 {
+        let (proxy, a, b) = start("cut=600,cutat=0.2");
+        let from = Instant::now();
+        let mut sent_in_cut = 0;
+        for n in 0..50 {
+            let at = from.elapsed().as_millis();
+            sent_in_cut += usize::from((200..800).contains(&at));
             a.send(&packet(n)).unwrap();
             b.send(&packet(n)).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
-        let (at_b, at_a) = (arrivals(&b), arrivals(&a));
+        let (at_b, at_a) = (arrivals(&a, &b, 0), arrivals(&b, &a, 0));
         let report = proxy.finish();
         for (way, got) in report.ways.iter().zip([at_b, at_a]) {
             let cut = &way[GAME].cut;
-            assert!((3..=11).contains(&cut.len()), "{cut:?}");
-            assert!(got.first() == Some(&0) && got.last() == Some(&19));
-            assert_eq!(got.len() + cut.len(), 20);
+            // About as many as were sent in that time: a busy machine sends fewer.
+            let about = (sent_in_cut / 2).max(1)..=sent_in_cut * 2;
+            assert!(about.contains(&cut.len()), "{sent_in_cut}: {cut:?}");
+            assert!(cut.windows(2).all(|w| w[1] == w[0] + 1), "{cut:?}");
+            assert!(got.first() == Some(&0) && got.last() == Some(&49));
+            assert_eq!(got.len() + cut.len(), 50);
         }
     }
 
     #[test]
     fn strangers_are_refused_and_a_new_race_starts_over() {
-        let (proxy, a, _b) = start("");
+        let (proxy, a, b) = start("");
         let stranger = UdpSocket::bind(SocketAddr::from(LOOPBACK)).unwrap();
         stranger.send_to(&packet(0), proxy.address()).unwrap();
         for bad in [&b"SSX3RLY2"[..], b"SSX3RLY20", &[b'2'; 41]] {
@@ -421,7 +444,7 @@ mod tests {
         a.send(&packet(0)).unwrap();
         let again = game(&proxy, 0);
         again.send(&packet(0)).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(arrivals(&again, &b, 0).ends_with(&[0]));
         let report = proxy.finish();
         assert_eq!(report.refused, 4);
         assert_eq!(report.ways[0][GAME].sent, 1);
