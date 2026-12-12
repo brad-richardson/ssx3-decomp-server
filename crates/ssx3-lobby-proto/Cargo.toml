@@ -1,0 +1,10 @@
+[package]
+name = "ssx3-lobby-proto"
+description = "The SSX 3 lobby's wire format: message framing, encode/decode and the message tags the lobby server and its tests share."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+proptest = "1"
