@@ -327,6 +327,10 @@ struct RelayCfg {
     port_start: u16,
     #[serde(default = "d_relay_end")]
     port_end: u16,
+    /// Added to the port that +ses names, for when players reach the relay
+    /// through something in front of it (port forwarding, netbench).
+    #[serde(default)]
+    advertise_offset: u16,
     #[serde(default = "d_relay_idle")]
     idle_timeout_secs: u64,
     /// Per-pair packet token bucket (sustained rate + burst). A stock-60
@@ -575,6 +579,7 @@ impl Default for RelayCfg {
             mode: d_relay_mode(),
             port_start: d_relay_start(),
             port_end: d_relay_end(),
+            advertise_offset: 0,
             idle_timeout_secs: d_relay_idle(),
             packets_per_sec: d_relay_pps(),
             burst_packets: d_relay_burst(),
@@ -1943,7 +1948,8 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
     };
     let mode = state.cfg.session.quick_mode.to_string();
     for (who, addr) in [(a_name, a_addr), (b_name, b_addr)] {
-        let body = ses_pairs_for(&pair, &who, &addr, &track, &mode);
+        let offset = state.cfg.relay.advertise_offset;
+        let body = ses_pairs_for(&pair, &who, &addr, &track, &mode, offset);
         let refs: Vec<(&str, &str)> = body.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let wire = ssx3_lobby_proto::encode(types::SES, types::SUB_ZERO, &refs, &[]);
         let writer = state
@@ -1971,6 +1977,7 @@ fn ses_pairs_for(
     addr: &str,
     track: &str,
     mode: &str,
+    port_offset: u16,
 ) -> Vec<(String, String)> {
     let oppo = if me == pair.a {
         pair.b.clone()
@@ -1997,7 +2004,7 @@ fn ses_pairs_for(
     }
     if let (Some(port), Some(tokens)) = (pair.relay_port, &pair.relay_tokens) {
         let role = if me == pair.a { 0 } else { 1 };
-        v.push(("RLYPORT".to_string(), port.to_string()));
+        v.push(("RLYPORT".to_string(), (port + port_offset).to_string()));
         v.push(("RLYROLE".to_string(), role.to_string()));
         v.push(("RLYTOK".to_string(), tokens[role].clone()));
     }
@@ -2035,6 +2042,14 @@ async fn main() {
     }
     if cfg.relay.port_start > cfg.relay.port_end {
         panic!("relay port_start > port_end");
+    }
+    if cfg
+        .relay
+        .port_end
+        .checked_add(cfg.relay.advertise_offset)
+        .is_none()
+    {
+        panic!("relay.advertise_offset puts port_end past 65535");
     }
     for (name, v) in [
         ("relay.packets_per_sec", cfg.relay.packets_per_sec),
@@ -2740,6 +2755,8 @@ mod tests {
         let (mut cfg, _) = test_cfg("always");
         cfg.relay.port_start = port;
         cfg.relay.port_end = port;
+        // Players dial the named port; the relay itself stays on its own.
+        cfg.relay.advertise_offset = 1;
         let state = build_state(cfg, vec![port], "testkey".into());
         let ll = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gl = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2766,8 +2783,8 @@ mod tests {
         let sb = gb.recv().await;
         ga.expect(&sa, "+ses");
         gb.expect(&sb, "+ses");
-        assert_eq!(sa.get("RLYPORT"), Some(port.to_string()).as_deref());
-        assert_eq!(sb.get("RLYPORT"), Some(port.to_string()).as_deref());
+        assert_eq!(sa.get("RLYPORT"), Some((port + 1).to_string()).as_deref());
+        assert_eq!(sb.get("RLYPORT"), Some((port + 1).to_string()).as_deref());
         assert_eq!(sa.get("RLYROLE"), Some("0"));
         assert_eq!(sb.get("RLYROLE"), Some("1"));
         assert_ne!(sa.get("RLYTOK"), sb.get("RLYTOK"));

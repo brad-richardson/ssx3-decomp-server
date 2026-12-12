@@ -13,6 +13,7 @@ The server side of online play for the SSX 3 decomp: lobby and matchmaking, an i
 
 - `crates/ssx3-lobby`: the lobby server. Login, the part of the buddy service the game needs, quick-match pairing, rooms with chat and challenges, and a UDP relay that carries the race link between two paired players. It also has an optional 120 Hz state-sync service, off by default, that the decomp doesn't use.
 - `crates/ssx3-lobby-proto`: the wire format the server and its tests share.
+- `crates/ssx3-netbench`: a bench for the race link. A UDP proxy that adds delay, jitter, loss and cuts in front of the relay, and a runner that starts two games behind it.
 - `spec`: the race protocol the decomp and this server are moving to, as a document with test vectors that don't depend on either. A draft. See [spec/README.md](spec/README.md).
 - `deploy`: a Dockerfile, a service unit, cloud host files and scripts for running your own copy. See [deploy/README.md](deploy/README.md).
 
@@ -37,6 +38,26 @@ SSX3_ONLINE=127.0.0.1:11000 cargo run --profile game -p ssx3 --bin ssx3
 
 Keep it local. Never point the game or this server at EA's or anyone else's servers.
 
+## Racing over a bad network
+
+`netbench` stands between the games and the relay and makes the network worse on purpose. The same seed always loses the same packets, so two builds can be compared on the same bad luck. In `lobby.toml`, send the games to the proxy rather than to the relay itself:
+
+```toml
+[relay]
+port_start = 3958
+port_end = 3958
+advertise_offset = 1000
+```
+
+Then, with the lobby running:
+
+```sh
+cargo run --release -p ssx3-netbench -- race --listen 127.0.0.1:4958 --relay 127.0.0.1:3958 \
+    --net typical,seed=7 --out bench/typical --a "CMD for one game" --b "CMD for the other"
+```
+
+Run it without arguments for the profiles and settings. Delay is the added round trip from one player to the other, and loss is per direction.
+
 ## Tests
 
 ```sh
@@ -56,3 +77,5 @@ This repository never contains game data, disc images, or code or assets generat
 MIT, see [LICENSE](LICENSE), except that the text and the fixtures in `spec` are [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 The lobby started out in my older [ssx3-120](https://github.com/brad-richardson/ssx3-120) repo, dual-licensed `GPL-3.0-or-later OR MIT`. It's used here under the MIT option.
+
+The network conditioner in `ssx3-netbench` is a Rust port of the one in [DevvyDont/ssx3](https://github.com/DevvyDont/ssx3), which is released under CC0 1.0. Thank you!
