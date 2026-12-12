@@ -11,6 +11,7 @@
   {"why": "no capabilities", "S3NP": "1", "S3CAP": null, "known": false, "result": "server-too-old"},
   {"why": "a newer server", "S3NP": "2,3", "S3CAP": "forwarded,framed", "known": false, "result": "game-too-old"},
   {"why": "an older server", "S3NP": "0", "S3CAP": "forwarded,framed", "known": false, "result": "server-too-old"},
+  {"why": "an older and a newer version", "S3NP": "0,2", "S3CAP": "forwarded,framed", "known": false, "result": "game-too-old"},
   {"why": "11 is not 1", "S3NP": "11", "S3CAP": "forwarded,framed", "known": false, "result": "game-too-old"},
   {"why": "not a number", "S3NP": "1,x", "S3CAP": "forwarded,framed", "known": false, "result": "unreadable"},
   {"why": "an empty field", "S3NP": "", "S3CAP": "forwarded,framed", "known": false, "result": "unreadable"}

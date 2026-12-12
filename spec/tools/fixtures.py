@@ -498,6 +498,7 @@ def lobby():
         ("no capabilities", "1", None, False, "server-too-old"),
         ("a newer server", "2,3", both, False, "game-too-old"),
         ("an older server", "0", both, False, "server-too-old"),
+        ("an older and a newer version", "0,2", both, False, "game-too-old"),
         ("11 is not 1", "11", both, False, "game-too-old"),
         ("not a number", "1,x", both, False, "unreadable"),
         ("an empty field", "", both, False, "unreadable"),
