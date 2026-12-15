@@ -637,6 +637,9 @@ struct GameSession {
     /// The Ranked Game choice sent with the waiter's latest search (see
     /// `qmfp_ranked`). Only waiters with the same choice are paired.
     ranked: bool,
+    /// The join check from this player's last `quik`: (build, protocol
+    /// version, rate). Only equal joins are paired.
+    join: Option<(String, String, String)>,
     session: Option<String>,
     last_active: Instant,
     writer: GameWriter,
@@ -1271,6 +1274,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             reported_addr,
                             login_stamp: stamp.clone(),
                             waiter_since: None,
+                            join: None,
                             ranked: true,
                             session: None,
                             last_active: Instant::now(),
@@ -1352,6 +1356,13 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             }
             "quik" => {
                 let kind = msg.get("KIND").unwrap_or("").to_string();
+                // The join check: a version or rate that is not this
+                // lobby's own is refused here, before any race loads. A
+                // build mismatch is refused at pairing (equal builds only).
+                let join_refusal = join_refusal(
+                    msg.get(ssx3_lobby_proto::JOIN_VERSION_KEY),
+                    msg.get(ssx3_lobby_proto::JOIN_RATE_KEY),
+                );
                 if persona.is_none() {
                     break;
                 }
@@ -1405,7 +1416,22 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             })
                             .count();
                         let ip_capped = my_waiters >= state.cfg.limits.max_queue_per_ip;
-                        if kind == "DeathRace" && !q.contains(&me) {
+                        if join_refusal.is_none() {
+                            if let Some(g) = games.get_mut(&me) {
+                                g.join = Some((
+                                    msg.get(ssx3_lobby_proto::JOIN_BUILD_KEY)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    msg.get(ssx3_lobby_proto::JOIN_VERSION_KEY)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    msg.get(ssx3_lobby_proto::JOIN_RATE_KEY)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        if kind == "DeathRace" && !q.contains(&me) && join_refusal.is_none() {
                             if q.len() >= state.cfg.limits.max_queue {
                                 warn!("quik queue full; echo-only");
                             } else if ip_capped {
@@ -1428,8 +1454,9 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                                 g.waiter_since = None;
                             }
                         }
-                        if kind == "*" {
-                            // gave up: echo only, never FULL, never paired
+                        if kind == "*" || join_refusal.is_some() {
+                            // gave up, or refused by the join check: echo
+                            // only, never FULL, never paired
                         } else if !q.contains(&me) {
                             full = true; // queue cap refused this quik
                         } else {
@@ -1443,7 +1470,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             }
                         }
                     }
-                    pair_after_echo = kind != "*";
+                    pair_after_echo = kind != "*" && join_refusal.is_none();
                 }
                 let mut echo: Vec<(String, String)> = msg
                     .pairs
@@ -1452,6 +1479,12 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     .collect();
                 if full {
                     echo.push(("FULL".to_string(), "1".to_string()));
+                }
+                if let Some(reason) = join_refusal {
+                    echo.push((
+                        ssx3_lobby_proto::JOIN_REFUSAL_KEY.to_string(),
+                        reason.to_string(),
+                    ));
                 }
                 let refs: Vec<(&str, &str)> =
                     echo.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1751,6 +1784,17 @@ async fn handle_buddy(state: Arc<State>, mut stream: TcpStream, peer: SocketAddr
 /// (deterministic; the wire leaves HOST selection open).
 /// Called after every quik; holds no lock across .await except via
 /// the relay spawn (which takes its own state clone).
+/// Why a join is refused, if it is: a stated version or rate that is not
+/// this lobby's own. Unstated fields refuse nothing here (two joins that
+/// state nothing can still pair; a stated and an unstated join cannot).
+fn join_refusal(version: Option<&str>, rate: Option<&str>) -> Option<&'static str> {
+    match (version, rate) {
+        (Some(v), _) if v != ssx3_lobby_proto::JOIN_VERSION => Some("version"),
+        (_, Some(r)) if r != ssx3_lobby_proto::JOIN_RATE => Some("rate"),
+        _ => None,
+    }
+}
+
 async fn try_pair(state: &Arc<State>) {
     pair_players(state, None).await;
 }
@@ -1825,6 +1869,21 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
             if let Some(i) = q.iter().position(|n| n == name) {
                 q.remove(i);
             }
+        }
+        // The join check at pairing: only equal (build, version, rate)
+        // joins race. A mismatch is refused here, before any race loads;
+        // both waiters keep their places.
+        let a_join = games.get(&a_name).and_then(|g| g.join.clone());
+        let b_join = games.get(&b_name).and_then(|g| g.join.clone());
+        if a_join != b_join {
+            warn!(a = %a_name, b = %b_name, "join mismatch; pair refused");
+            if chosen.is_none() {
+                q.push_front(b_name.clone());
+                q.push_front(a_name.clone());
+            } else {
+                q.retain(|n| n != &a_name && n != &b_name);
+            }
+            return;
         }
         let a_peer = games.get(&a_name).unwrap().peer;
         let b_peer = games.get(&b_name).unwrap().peer;
@@ -3152,6 +3211,16 @@ mod tests {
     /// The pairer finds the first eligible pair behind a
     /// blocked head instead of stalling the queue.
     #[test]
+    #[test]
+    fn join_refusal_names_version_then_rate() {
+        assert_eq!(join_refusal(Some("2"), Some("120")), Some("version"));
+        assert_eq!(join_refusal(Some("1"), Some("60")), Some("rate"));
+        assert_eq!(join_refusal(Some("2"), Some("60")), Some("version"));
+        assert_eq!(join_refusal(Some("1"), Some("120")), None);
+        assert_eq!(join_refusal(None, None), None);
+        assert_eq!(join_refusal(None, Some("60")), Some("rate"));
+    }
+
     fn pick_pair_skips_blocked_head_and_keeps_order() {
         let a: IpAddr = "192.0.2.1".parse().unwrap();
         let b: IpAddr = "192.0.2.2".parse().unwrap();
