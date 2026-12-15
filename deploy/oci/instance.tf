@@ -40,6 +40,14 @@ resource "oci_core_instance" "lobby" {
     display_name     = "ssx3-lobby-vnic"
   }
 
+  # Managed Bastion SSH sessions need the agent Bastion plugin.
+  agent_config {
+    plugins_config {
+      name          = "Bastion"
+      desired_state = "ENABLED"
+    }
+  }
+
   metadata = {
     ssh_authorized_keys = file(pathexpand(var.ssh_public_key_path))
     user_data           = filebase64("${path.module}/cloud-init.yaml")

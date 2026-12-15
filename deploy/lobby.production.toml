@@ -1,0 +1,90 @@
+# Production config for Brad's Oracle lobby host (deployed by
+# .github/workflows/deploy.yml through deploy/deploy.sh).
+# Values mirror the host the lab runs today; see the lab infra
+# README/RUNBOOK for the operator history. Change ports here and in
+# deploy/oci (relay/state ranges) together.
+[lobby]
+bind = "0.0.0.0"
+# The IP clients dial AND the IP named in +ses/news (never 0.0.0.0).
+# This is the public address of the Oracle host (DNS ssx.bradr.dev).
+advertise_ip = "163.192.214.113"
+motd = "WIP Server"
+
+[ports]
+lobby = 11000
+game = 10901
+buddy = 13505
+
+[[rooms]]
+name = "Beginner"
+peak = 1
+[[rooms]]
+name = "Advanced"
+peak = 2
+[[rooms]]
+name = "Elite"
+peak = 3
+[[rooms]]
+name = "Intermediate"
+peak = 4
+
+# Scaled for the 3658-4657 relay range (999 pairs), as deployed on
+# 2026-10-18; the crate defaults fit the smaller 3658-3757 range.
+[limits]
+max_connections = 8192
+max_per_ip = 16
+msg_per_sec_per_ip = 60
+max_sessions = 4096
+max_queue = 4096
+max_pairs = 999
+max_pairs_per_ip = 4
+max_queue_per_ip = 8
+max_sessions_per_ip = 6
+waiter_timeout_secs = 600
+idle_probe_secs = 90
+idle_close_secs = 240
+buddy_close_secs = 300
+paired_grace_secs = 300
+
+[auth]
+mode = "open"
+
+[relay]
+mode = "always"
+port_start = 3658
+port_end = 4657
+idle_timeout_secs = 120
+packets_per_sec = 300
+burst_packets = 600
+per_role_per_sec = 150
+per_role_burst = 300
+handshake_per_sec = 5
+handshake_burst = 10
+bytes_per_sec_per_pair = 8192
+burst_bytes_per_pair = 32768
+global_bytes_per_sec = 8192000
+global_burst_bytes = 16777216
+monthly_egress_cap_bytes = 8796093022208
+
+[health]
+port = 8080
+
+[session]
+# On, as in production today: the relay learns the listen side from a
+# non-game registration and drops mismatches.
+token = true
+# Empty list = the fixed quick_track below, as in production today
+# (the crate default, if this key is omitted, picks a random course).
+quick_tracks = []
+quick_track = 2
+quick_mode = 0
+server_key = ""
+
+[state_sync]
+# Off: the decomp client does not use this service (see README).
+# The crate would otherwise also listen on UDP 3657 (+ legacy 3757);
+# enabling it is a separate, deliberate change.
+enable = false
+bind = "127.0.0.1"
+port = 3657
+legacy_ports = [3757]

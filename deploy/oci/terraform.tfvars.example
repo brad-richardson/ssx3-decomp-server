@@ -17,3 +17,6 @@ admin_cidrs = [
 player_cidrs = [
   # "192.0.2.10/32",
 ]
+
+# Deploy Bastion: public key path only; never put a private key here.
+# deploy_api_public_key_path = "~/.ssh/oci_deploy.pub"

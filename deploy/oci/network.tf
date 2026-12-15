@@ -62,6 +62,16 @@ resource "oci_core_security_list" "lobby" {
     }
   }
 
+  # Bastion (bastion.tf): its private endpoint may reach SSH only.
+  ingress_security_rules {
+    source   = local.bastion_subnet_cidr
+    protocol = "6" # TCP
+    tcp_options {
+      min = 22
+      max = 22
+    }
+  }
+
   dynamic "ingress_security_rules" {
     for_each = local.player_tcp
     content {

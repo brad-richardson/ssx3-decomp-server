@@ -1,0 +1,156 @@
+name: Deploy lobby
+
+# Release deploy for Brad's Oracle lobby host. Tagging v* builds the
+# static aarch64 musl lobby, attaches it (with its sha256) to the
+# GitHub release, then deploys it through an OCI Bastion managed SSH
+# session. workflow_dispatch deploys the chosen ref the same way,
+# without touching any release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+      - name: Build static aarch64 musl lobby
+        env:
+          RUSTFLAGS: "-C linker=rust-lld"
+        run: cargo build --release --locked -p ssx3-lobby --target aarch64-unknown-linux-musl
+      - name: Stage binary and checksum
+        id: hash
+        run: |
+          mkdir -p target/deploy
+          cp target/aarch64-unknown-linux-musl/release/ssx3-lobby target/deploy/ssx3-lobby
+          file target/deploy/ssx3-lobby
+          cd target/deploy
+          sha256sum ssx3-lobby > ssx3-lobby.sha256
+          echo "sha256=$(cut -d' ' -f1 ssx3-lobby.sha256)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssx3-lobby-aarch64-musl
+          path: |
+            target/deploy/ssx3-lobby
+            target/deploy/ssx3-lobby.sha256
+          if-no-files-found: error
+      - name: Attach binary to the release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" target/deploy/ssx3-lobby target/deploy/ssx3-lobby.sha256 --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" target/deploy/ssx3-lobby target/deploy/ssx3-lobby.sha256 --generate-notes --title "$GITHUB_REF_NAME"
+          fi
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ssx3-lobby-aarch64-musl
+          path: target/deploy
+      - name: Verify the downloaded binary matches the build
+        run: |
+          cd target/deploy
+          sha256sum -c ssx3-lobby.sha256
+          test "$(cut -d' ' -f1 ssx3-lobby.sha256)" = "${{ needs.build.outputs.sha256 }}"
+      - name: Install the OCI CLI
+        run: pip install --user oci-cli
+      - name: Open a Bastion session and deploy
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_API_KEY: ${{ secrets.OCI_API_KEY }}
+          OCI_BASTION_OCID: ${{ secrets.OCI_BASTION_OCID }}
+          OCI_INSTANCE_OCID: ${{ secrets.OCI_INSTANCE_OCID }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          umask 077
+          mkdir -p "$HOME/.oci" "$HOME/.ssh"
+          printf '%s\n' "$OCI_API_KEY" > "$HOME/.oci/api_key.pem"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          ssh-keygen -y -f "$HOME/.ssh/deploy_key" > "$HOME/.ssh/deploy_key.pub"
+          cat > "$HOME/.oci/config" <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=$HOME/.oci/api_key.pem
+          EOF
+
+          session_id=""
+          cleanup() {
+            if [ -n "$session_id" ]; then
+              oci bastion session delete --session-id "$session_id" --force || true
+            fi
+            rm -f "$HOME/.oci/api_key.pem" "$HOME/.ssh/deploy_key"
+          }
+          trap cleanup EXIT
+
+          private_ip=$(oci compute instance list-vnics --instance-id "$OCI_INSTANCE_OCID" --query 'data[0]."private-ip"' --raw-output)
+
+          session_id=$(oci bastion session create-managed-ssh \
+            --bastion-id "$OCI_BASTION_OCID" \
+            --target-resource-id "$OCI_INSTANCE_OCID" \
+            --target-private-ip "$private_ip" \
+            --target-port 22 \
+            --target-os-username ubuntu \
+            --ssh-public-key-file "$HOME/.ssh/deploy_key.pub" \
+            --session-ttl 3600 \
+            --display-name "deploy-${GITHUB_SHA::7}" \
+            --wait-for-state SUCCEEDED \
+            --query 'data.id' --raw-output)
+
+          ssh_command=$(oci bastion session get --session-id "$session_id" --query 'data."ssh-metadata".command' --raw-output)
+          echo "bastion session $session_id is up"
+
+          # The session command is a complete ssh invocation to the
+          # target through the bastion (it embeds a ProxyCommand to the
+          # bastion endpoint). Reuse that ProxyCommand so deploy.sh
+          # stays transport-agnostic; fail loudly if the CLI ever
+          # changes the shape instead of deploying over the wrong path.
+          proxy_command=$(printf '%s' "$ssh_command" | sed -n 's/.*-o ProxyCommand="\([^"]*\)".*/\1/p')
+          if [ -z "$proxy_command" ]; then
+            echo "could not extract a ProxyCommand from the bastion session command" >&2
+            exit 1
+          fi
+          proxy_command=${proxy_command//<privateKey>/$HOME/.ssh/deploy_key}
+          proxy_command=${proxy_command//\~/$HOME}
+
+          TARGET="ubuntu@$private_ip" \
+          BINARY="target/deploy/ssx3-lobby" \
+          CONFIG="deploy/lobby.production.toml" \
+          UNIT="deploy/systemd/ssx3-lobby.service" \
+          SSH_KEY="$HOME/.ssh/deploy_key" \
+          PROXY_COMMAND="$proxy_command" \
+          deploy/deploy.sh
+
+          oci bastion session delete --session-id "$session_id" --force
+          session_id=""
+          echo "bastion session deleted"

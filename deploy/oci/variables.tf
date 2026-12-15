@@ -115,3 +115,19 @@ variable "budget_alert_email" {
   description = "Who gets the budget alerts (comma-separated)."
   type        = string
 }
+
+variable "deploy_api_public_key_path" {
+  description = "Public key file for the deploy CI user's OCI API key. Empty: no key is created. The private key is never a Terraform input."
+  type        = string
+  default     = ""
+}
+
+variable "bastion_client_cidrs" {
+  description = "Who may SSH to the Bastion endpoint itself (session use also needs the deploy identity and session key). World-open by default because hosted CI runner addresses are ephemeral."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+  validation {
+    condition     = alltrue([for cidr in var.bastion_client_cidrs : can(cidrhost(cidr, 0))])
+    error_message = "bastion_client_cidrs must contain valid CIDRs."
+  }
+}

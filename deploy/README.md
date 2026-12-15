@@ -13,6 +13,7 @@ For playing on one machine you don't need any of this; see "Running it locally" 
 | `systemd/` | The service that runs the binary on a Linux host as its own user, with no write access. |
 | `oci/` | OpenTofu files for one small Arm host on Oracle Cloud, with its network, firewall and a spending alert. |
 | `scripts/deploy-lobby.sh` | Installs or updates the server on a host over ssh, then checks that it answers. |
+| `deploy.sh` + `lobby.production.toml` | The production deploy the GitHub workflow runs through an OCI Bastion session: same flow as `scripts/deploy-lobby.sh`, plus automatic rollback to the kept previous binary on failure. The config is the production host's, not an example. |
 | `scripts/rollback-lobby.sh` | Goes back to the binary and config that the last deploy replaced. |
 | `scripts/harden-host.sh` | Key-only ssh and automatic security updates. The `oci/` host already has this. |
 | `scripts/retry-instance.sh` | Keeps trying to create the `oci/` instance when the cloud is full. It never changes or replaces one. |
@@ -32,6 +33,34 @@ Nothing about a real host belongs in git. These files are ignored:
 | `deploy/oci/terraform.tfvars` | `deploy/oci/terraform.tfvars.example` | cloud account, region and who can connect |
 
 For a server that others can reach, set two things in `lobby.toml`: `bind = "0.0.0.0"`, and `advertise_ip` to the address players connect to.
+
+## CI deploy through OCI Bastion
+
+`../.github/workflows/deploy.yml` runs on a `v*` tag (or manually): it
+builds the static `aarch64-unknown-linux-musl` lobby on an arm runner,
+attaches the binary and its sha256 to the GitHub release, then a
+`production`-environment job opens an OCI Bastion managed SSH session
+with the OCI CLI, runs `deploy.sh` through it (install, keep the
+previous binary, restart, attest the running hash, health-check the
+listeners, automatic rollback on failure), and deletes the session.
+
+The job needs these secrets in the `production` environment (names
+only; values never belong in the repo): `OCI_USER_OCID`,
+`OCI_TENANCY_OCID`, `OCI_FINGERPRINT`, `OCI_REGION`, `OCI_API_KEY`
+(the deploy user's API private key), `OCI_BASTION_OCID`,
+`OCI_INSTANCE_OCID`, and `DEPLOY_SSH_KEY` (the session SSH private
+key). Config and ports come from `lobby.production.toml` in this
+folder, never from secrets. The Bastion, its deploy-only IAM identity
+and the one security-list rule it needs (its subnet to TCP 22 only)
+are in `oci/bastion.tf`; the Oracle Cloud Agent Bastion plugin must be
+enabled on the instance, which `oci/instance.tf` does.
+
+Considered: deploying over direct SSH from the workflow (rejected:
+runner addresses are ephemeral, so SSH ingress would have to open to
+the world), and a Bastion port-forwarding session instead of a managed
+SSH session (rejected: managed SSH needs no inbound port on the host
+beyond the bastion rule, and the session's own ssh command carries
+the proxy settings).
 
 ## With Docker
 
