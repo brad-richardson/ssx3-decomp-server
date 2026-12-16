@@ -1,0 +1,4 @@
+# The deploy key's forced command may run only the entry script with
+# no arguments, and sudo must hand it SSH_ORIGINAL_COMMAND.
+Defaults!/usr/local/sbin/ssx3-deploy-entry env_keep += "SSH_ORIGINAL_COMMAND"
+ssx3-deploy ALL=(root) NOPASSWD: /usr/local/sbin/ssx3-deploy-entry ""
