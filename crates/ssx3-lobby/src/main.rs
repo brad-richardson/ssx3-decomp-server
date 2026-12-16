@@ -1829,12 +1829,16 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
         // Pick the first eligible pair behind a blocked head
         // instead of stalling the queue. Blocked waiters keep their places
         // and retry on the next quik; dead sessions are dropped.
-        let views: Vec<(String, Option<IpAddr>, bool)> = q
+        let views: Vec<Waiter> = q
             .iter()
             .map(|name| {
                 let g = games.get(name);
-                let ip = g.filter(|g| g.session.is_none()).map(|g| g.peer.ip());
-                (name.clone(), ip, g.is_none_or(|g| g.ranked))
+                Waiter {
+                    name: name.clone(),
+                    ip: g.filter(|g| g.session.is_none()).map(|g| g.peer.ip()),
+                    ranked: g.is_none_or(|g| g.ranked),
+                    join: g.and_then(|g| g.join.clone()),
+                }
             })
             .collect();
         let pair_ips: Vec<(IpAddr, IpAddr)> = state
@@ -1870,19 +1874,14 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
                 q.remove(i);
             }
         }
-        // The join check at pairing: only equal (build, version, rate)
-        // joins race. A mismatch is refused here, before any race loads;
-        // both waiters keep their places.
+        // The join check for a chosen pair (the queue's own picks are
+        // compatible already): only equal (build, version, rate) joins race.
+        // A mismatch is refused here, before any race loads.
         let a_join = games.get(&a_name).and_then(|g| g.join.clone());
         let b_join = games.get(&b_name).and_then(|g| g.join.clone());
         if a_join != b_join {
             warn!(a = %a_name, b = %b_name, "join mismatch; pair refused");
-            if chosen.is_none() {
-                q.push_front(b_name.clone());
-                q.push_front(a_name.clone());
-            } else {
-                q.retain(|n| n != &a_name && n != &b_name);
-            }
+            q.retain(|n| n != &a_name && n != &b_name);
             return;
         }
         let a_peer = games.get(&a_name).unwrap().peer;
@@ -2252,16 +2251,28 @@ fn qmfp_ranked(qmfp: Option<&str>) -> bool {
     qmfp.is_none_or(|v| !v.split(',').next().unwrap_or("").trim().is_empty())
 }
 
-/// First eligible pair behind a blocked head (pure,
-/// unit-tested). `waiters` is the queue in order with each waiter's member
-/// IP (`None` = dead session) and ranked choice; only waiters with the same
-/// choice pair, because a ranked and an unranked game set up different races
-/// and desync. `pair_ips` lists existing pairs' member IPs.
+/// One quick-match waiter as `pick_pair` sees it.
+struct Waiter {
+    name: String,
+    /// Member IP (`None` = dead session).
+    ip: Option<IpAddr>,
+    /// The Ranked Game choice of the waiter's search.
+    ranked: bool,
+    /// The join check of the waiter's search: (build, protocol version, rate).
+    join: Option<(String, String, String)>,
+}
+
+/// First eligible pair behind a blocked head (pure, unit-tested).
+/// `waiters` is the queue in order. Two waiters pair only when their ranked
+/// choice is the same (a ranked and an unranked game set up different races
+/// and desync) and their joins (build, version, rate) are equal, so players
+/// on another build never hold up the ones behind them. `pair_ips` lists
+/// existing pairs' member IPs.
 /// Returns the two names in queue order plus dead names to drop. Blocked
 /// waiters are skipped in place (they retry on the next quik); when no pair
 /// is eligible the queue is left untouched apart from dead pruning.
 fn pick_pair(
-    waiters: &[(String, Option<IpAddr>, bool)],
+    waiters: &[Waiter],
     pair_ips: &[(IpAddr, IpAddr)],
     max_pairs: usize,
     egress_capped: bool,
@@ -2269,8 +2280,8 @@ fn pick_pair(
 ) -> (Option<(String, String)>, Vec<String>) {
     let dead: Vec<String> = waiters
         .iter()
-        .filter(|(_, ip, _)| ip.is_none())
-        .map(|(n, _, _)| n.clone())
+        .filter(|w| w.ip.is_none())
+        .map(|w| w.name.clone())
         .collect();
     if pair_ips.len() >= max_pairs || egress_capped {
         return (None, dead);
@@ -2281,24 +2292,24 @@ fn pick_pair(
             .filter(|(a, b)| *a == ip || *b == ip)
             .count()
     };
-    for i in 0..waiters.len() {
-        let Some(a) = waiters[i].1 else {
+    for (i, first) in waiters.iter().enumerate() {
+        let Some(a) = first.ip else {
             continue;
         };
         if on_ip(a) >= max_pairs_per_ip {
             continue;
         }
-        for j in (i + 1)..waiters.len() {
-            let Some(b) = waiters[j].1 else {
+        for second in &waiters[i + 1..] {
+            let Some(b) = second.ip else {
                 continue;
             };
-            if waiters[j].2 != waiters[i].2 {
+            if second.ranked != first.ranked || second.join != first.join {
                 continue;
             }
             if on_ip(b) >= max_pairs_per_ip {
                 continue;
             }
-            return (Some((waiters[i].0.clone(), waiters[j].0.clone())), dead);
+            return (Some((first.name.clone(), second.name.clone())), dead);
         }
     }
     (None, dead)
@@ -3208,9 +3219,6 @@ mod tests {
         drop(held);
     }
 
-    /// The pairer finds the first eligible pair behind a
-    /// blocked head instead of stalling the queue.
-    #[test]
     #[test]
     fn join_refusal_names_version_then_rate() {
         assert_eq!(join_refusal(Some("2"), Some("120")), Some("version"));
@@ -3221,32 +3229,38 @@ mod tests {
         assert_eq!(join_refusal(None, Some("60")), Some("rate"));
     }
 
+    fn waiter(name: &str, ip: Option<IpAddr>, ranked: bool) -> Waiter {
+        Waiter {
+            name: name.to_string(),
+            ip,
+            ranked,
+            join: None,
+        }
+    }
+
+    /// The pairer finds the first eligible pair behind a
+    /// blocked head instead of stalling the queue.
+    #[test]
     fn pick_pair_skips_blocked_head_and_keeps_order() {
         let a: IpAddr = "192.0.2.1".parse().unwrap();
         let b: IpAddr = "192.0.2.2".parse().unwrap();
         let c: IpAddr = "192.0.2.3".parse().unwrap();
         // One pair already on a's IP with cap 1: a1/a2 blocked, b1/c1 pair.
         let w = vec![
-            ("a1".to_string(), Some(a), true),
-            ("a2".to_string(), Some(a), true),
-            ("b1".to_string(), Some(b), true),
-            ("c1".to_string(), Some(c), true),
+            waiter("a1", Some(a), true),
+            waiter("a2", Some(a), true),
+            waiter("b1", Some(b), true),
+            waiter("c1", Some(c), true),
         ];
         let (pick, dead) = pick_pair(&w, &[(a, a)], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         assert!(dead.is_empty());
         // Eligible head pairs first.
-        let w = vec![
-            ("b1".to_string(), Some(b), true),
-            ("c1".to_string(), Some(c), true),
-        ];
+        let w = vec![waiter("b1", Some(b), true), waiter("c1", Some(c), true)];
         let (pick, _) = pick_pair(&w, &[], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         // Global ceilings block everybody but still report the dead.
-        let w = vec![
-            ("gone".to_string(), None, true),
-            ("b1".to_string(), Some(b), true),
-        ];
+        let w = vec![waiter("gone", None, true), waiter("b1", Some(b), true)];
         let (pick, dead) = pick_pair(&w, &[], 0, false, 1);
         assert_eq!(pick, None);
         assert_eq!(dead, vec!["gone".to_string()]);
@@ -3254,18 +3268,15 @@ mod tests {
         assert_eq!(pick, None);
         // Dead sessions are pruned while the live pair behind them is picked.
         let w = vec![
-            ("gone".to_string(), None, true),
-            ("b1".to_string(), Some(b), true),
-            ("c1".to_string(), Some(c), true),
+            waiter("gone", None, true),
+            waiter("b1", Some(b), true),
+            waiter("c1", Some(c), true),
         ];
         let (pick, dead) = pick_pair(&w, &[], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         assert_eq!(dead, vec!["gone".to_string()]);
         // Everyone capped: no pick, nothing pruned.
-        let w = vec![
-            ("a1".to_string(), Some(a), true),
-            ("a2".to_string(), Some(a), true),
-        ];
+        let w = vec![waiter("a1", Some(a), true), waiter("a2", Some(a), true)];
         let (pick, dead) = pick_pair(&w, &[(a, a)], 98, false, 1);
         assert_eq!(pick, None);
         assert!(dead.is_empty());
@@ -3276,7 +3287,7 @@ mod tests {
     #[test]
     fn pick_pair_matches_ranked_choice() {
         let ip = |n: u8| -> IpAddr { format!("192.0.2.{n}").parse().unwrap() };
-        let w = |name: &str, n: u8, ranked: bool| (name.to_string(), Some(ip(n)), ranked);
+        let w = |name: &str, n: u8, ranked: bool| waiter(name, Some(ip(n)), ranked);
         let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
         // Mixed waiters alone never pair, in either order.
         let (pick, _) = pick_pair(&[w("r", 1, true), w("u", 2, false)], &[], 98, false, 1);
@@ -3295,6 +3306,26 @@ mod tests {
         let q = [w("u1", 1, false), w("r1", 2, true), w("r2", 3, true)];
         let (pick, _) = pick_pair(&q, &[], 98, false, 1);
         assert_eq!(pick, pair("r1", "r2"));
+    }
+
+    /// Only equal joins pair, and an incompatible head never holds up a
+    /// compatible pair behind it.
+    #[test]
+    fn pick_pair_matches_join() {
+        let ip = |n: u8| -> IpAddr { format!("192.0.2.{n}").parse().unwrap() };
+        let w = |name: &str, n: u8, build: &str| Waiter {
+            join: Some((build.to_string(), "1".to_string(), "120".to_string())),
+            ..waiter(name, Some(ip(n)), true)
+        };
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        let (pick, _) = pick_pair(&[w("x", 1, "aaa"), w("y", 2, "bbb")], &[], 98, false, 1);
+        assert_eq!(pick, None);
+        let q = [w("x", 1, "aaa"), w("y", 2, "bbb"), w("z", 3, "bbb")];
+        let (pick, _) = pick_pair(&q, &[], 98, false, 1);
+        assert_eq!(pick, pair("y", "z"));
+        let q = [w("x", 1, "aaa"), w("y", 2, "bbb"), w("z", 3, "aaa")];
+        let (pick, _) = pick_pair(&q, &[], 98, false, 1);
+        assert_eq!(pick, pair("x", "z"));
     }
 
     /// The ranked choice is the first `QMFP` field: `1` on, empty off.
