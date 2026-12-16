@@ -1417,9 +1417,9 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             .count();
                         let ip_capped = my_waiters >= state.cfg.limits.max_queue_per_ip;
                         if let Some(g) = games.get_mut(&me) {
-                            if join_refusal.is_some() {
-                                // A refused search leaves the queue (below)
-                                // and its earlier join with it.
+                            if join_refusal.is_some() || kind == "*" {
+                                // A refused or canceled search leaves the
+                                // queue (below) and its earlier join with it.
                                 g.join = None;
                             } else if kind == "DeathRace" {
                                 // What the search is paired by, always
@@ -1869,16 +1869,6 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
             if let Some(i) = q.iter().position(|n| n == name) {
                 q.remove(i);
             }
-        }
-        // The join check for a chosen pair (the queue's own picks are
-        // compatible already): only equal (build, version, rate) joins race.
-        // A mismatch is refused here, before any race loads.
-        let a_join = games.get(&a_name).and_then(|g| g.join.clone());
-        let b_join = games.get(&b_name).and_then(|g| g.join.clone());
-        if a_join != b_join {
-            warn!(a = %a_name, b = %b_name, "join mismatch; pair refused");
-            q.retain(|n| n != &a_name && n != &b_name);
-            return;
         }
         let a_peer = games.get(&a_name).unwrap().peer;
         let b_peer = games.get(&b_name).unwrap().peer;
@@ -2842,6 +2832,50 @@ mod tests {
         b.expect(&e, "quik");
         assert!(quiet(&mut a).await, "a refused search must not be paired");
         assert!(quiet(&mut b).await, "nobody compatible is waiting");
+    }
+
+    /// End to end: a search that was canceled leaves nothing behind that a
+    /// room challenge is compared on, so a player who searched and gave up
+    /// can still race a player who never searched.
+    #[tokio::test]
+    async fn a_canceled_search_does_not_stand_in_the_way_of_a_room_challenge() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut a, _ba) = login(&state, lp, gp, bp, "searcher").await;
+        let (mut b, _bb) = login(&state, lp, gp, bp, "roomer").await;
+        let search = [
+            ("KIND", "DeathRace"),
+            ("QMFP", "1,1,1,1,1"),
+            (ssx3_lobby_proto::JOIN_BUILD_KEY, "abc123-desktop"),
+            (
+                ssx3_lobby_proto::JOIN_VERSION_KEY,
+                ssx3_lobby_proto::JOIN_VERSION,
+            ),
+            (ssx3_lobby_proto::JOIN_RATE_KEY, ssx3_lobby_proto::JOIN_RATE),
+        ];
+        a.send(types::QUIK, &search).await;
+        a.until("quik").await;
+        a.send(types::QUIK, &[("KIND", "*")]).await;
+        a.until("quik").await;
+        assert!(state.games.lock().unwrap()["searcher"].join.is_none());
+
+        let room = [("NAME", "Beginner.Mine")];
+        a.send(rooms::ROOM, &room).await;
+        a.until("room").await;
+        a.send(rooms::MOVE, &room).await;
+        a.until("move").await;
+        b.send(rooms::MOVE, &room).await;
+        b.until("move").await;
+        a.send(types::CHAL, &[("PERS", "roomer"), ("HOST", "1")])
+            .await;
+        a.until("chal").await;
+        b.send(types::CHAL, &[("PERS", "searcher"), ("HOST", "0")])
+            .await;
+        let e = b.until("chal").await;
+        assert_eq!(e.get("MODE"), Some("play"));
+        let sb = b.until("+ses").await;
+        let sa = a.until("+ses").await;
+        assert_eq!(sa.get("OPPO"), Some("roomer"));
+        assert_eq!(sb.get("OPPO"), Some("searcher"));
     }
 
     /// End to end: a repeated search updates its Ranked choice with its join,
