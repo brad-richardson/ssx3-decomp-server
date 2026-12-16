@@ -14,7 +14,7 @@ For playing on one machine you don't need any of this; see "Running it locally" 
 | `oci/` | OpenTofu files for one small Arm host on Oracle Cloud, with its network, firewall and a spending alert. |
 | `scripts/deploy-lobby.sh` | Installs or updates the server on a host over ssh, then checks that it answers. |
 | `deploy.sh` | Root deploy for one release tag: download, compute the digest, verify sha256 and the provenance bundle, snapshot, install, attest, health-check, restore on failure. |
-| `entry/ssx3-deploy-entry` | The SSH forced command: reads only `SSH_ORIGINAL_COMMAND` (`deploy vX.Y.Z <commit>`), takes a root flock, runs `deploy.sh` synchronously and returns its exit code. |
+| `entry/ssx3-deploy-entry` | The SSH forced command: reads only `SSH_ORIGINAL_COMMAND` (`deploy vX.Y.Z <commit>`), takes no lock itself (`deploy.sh` takes the shared deploy lock), runs it synchronously and returns its exit code. |
 | `bootstrap-host.sh` + `bootstrap-remote.sh` | One-time host install over the operator's existing ssh: explicit file list, pinned cosign, deploy user/key/sudoers (versions recorded). |
 | `scripts/rollback-lobby.sh` | Goes back to the binary and config that the last deploy replaced. |
 | `scripts/harden-host.sh` | Key-only ssh and automatic security updates. The `oci/` host already has this. |
@@ -62,9 +62,10 @@ not opened anywhere new: the security list keeps it home-IP-only,
 and the tunnel reaches sshd on localhost.
 
 On the host, sshd needs no configuration change at all. The
-dedicated `ssx3-deploy` user (locked password, `/usr/sbin/nologin`
-shell, home that holds only the key slot) has exactly one key, in a
-root-owned `authorized_keys`, restricted at the key itself:
+dedicated `ssx3-deploy` user (locked password, `/bin/bash` only
+because sshd runs a forced command through the user's shell, home
+that holds only the key slot) has exactly one key, in a root-owned
+`authorized_keys`, restricted at the key itself:
 
     restrict,command="sudo -n /usr/local/sbin/ssx3-deploy-entry" ssh-ed25519 …
 

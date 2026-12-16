@@ -13,7 +13,9 @@ SHA=0123456789abcdef0123456789abcdef01234567
 cat > "$TMP/deploy-stub.sh" <<'STUBEOF'
 #!/bin/sh
 echo "stub deploy: $1 at ${EXPECTED_COMMIT:-none}"
-[ "${STUB_FAIL:-0}" = 1 ] && exit 41
+# The entry runs the deploy under env -i, so failure is keyed on the
+# tag argument, not an inherited control variable.
+[ "$1" = v9.9.9 ] && exit 41
 # Simulate the busy lock living in deploy.sh: the entry no longer locks.
 exit 0
 STUBEOF
@@ -64,7 +66,7 @@ NLCMD=$(printf 'deploy v1.2.3 %s\nx' "$SHA")
 SSH_ORIGINAL_COMMAND="$NLCMD" sh "$ENTRY_TEST" >/dev/null 2>&1; check "embedded newline refused" 64 $?
 run_entry "shell" >/dev/null 2>&1; check "bare shell word refused" 64 $?
 run_entry "__UNSET__" >/dev/null 2>&1; check "no command refused" 64 $?
-SSH_ORIGINAL_COMMAND="deploy v9.9.9 $SHA" STUB_FAIL=1 sh "$ENTRY_TEST" >/dev/null 2>&1; check "deploy exit code passes through" 41 $?
+SSH_ORIGINAL_COMMAND="deploy v9.9.9 $SHA" sh "$ENTRY_TEST" >/dev/null 2>&1; check "deploy exit code passes through" 41 $?
 
 # (Busy/lock serialization lives in deploy.sh and is exercised on
 # the orb host; the entry itself only validates and calls it.)

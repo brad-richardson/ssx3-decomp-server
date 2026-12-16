@@ -75,7 +75,7 @@ bash -n deploy/deploy.sh
 bash -n deploy/bootstrap-remote.sh
 sh -n deploy/entry/ssx3-deploy-entry
 python3 - <<'PYEOF'
-import configparser, ipaddress, json, tomllib
+import configparser, ipaddress, json, os, tomllib
 
 compile(open("deploy/entry/verify_provenance.py", "rb").read(),
         "verify_provenance.py", "exec")
@@ -99,14 +99,30 @@ if env_text.strip():
 
 mode = open("key-mode").read().strip()
 assert mode in ("replace", "keep", "remove"), mode
+def check_key_record(line):
+    import base64, struct
+    prefix = 'restrict,command="sudo -n /usr/local/sbin/ssx3-deploy-entry" ssh-ed25519 '
+    assert line.startswith(prefix), "key record shape"
+    blob = base64.b64decode(line[len(prefix):].split()[0], validate=True)
+    (name_len,) = struct.unpack(">I", blob[:4])
+    assert blob[4:4 + name_len] == b"ssh-ed25519", "not an Ed25519 blob"
+    rest = blob[4 + name_len:]
+    (key_len,) = struct.unpack(">I", rest[:4])
+    assert key_len == 32 and len(rest) == 36, "Ed25519 key must be 32 bytes"
+
 if mode == "replace":
     lines = open("deploy-authorized_keys").read().splitlines()
     assert len(lines) == 1, "exactly one key record"
-    line = lines[0]
-    prefix = 'restrict,command="sudo -n /usr/local/sbin/ssx3-deploy-entry" ssh-ed25519 '
-    assert line.startswith(prefix), "key record shape"
-    import base64
-    base64.b64decode(line[len(prefix):].split()[0], validate=True)
+    check_key_record(lines[0])
+elif mode == "keep":
+    path = "/var/lib/ssx3-deploy-ssh/.ssh/authorized_keys"
+    try:
+        current = open(path).read().splitlines()
+    except FileNotFoundError:
+        raise SystemExit("key-mode keep but no installed key slot exists")
+    assert len(current) == 1, "retained slot must hold exactly one key"
+    check_key_record(current[0])
+    assert os.stat(path).st_uid == 0, "retained slot must be root-owned"
 print("candidate policy, key, TOML, unit and env ok")
 PYEOF
 visudo -cf deploy/sudoers/ssx3-deploy-entry
@@ -158,7 +174,9 @@ done
 if [ -d /opt/ssx3-lobby-deploy ]; then touch "$BACKUP/opt.present"; fi
 
 restore_access() {
+  trap - ERR
   echo "bootstrap failed; restoring entry, grant, key, env and tree together" >&2
+  local failures=0
   for pair in \
     "entry /usr/local/sbin/ssx3-deploy-entry 0755" \
     "sudoers /etc/sudoers.d/ssx3-deploy-entry 0440" \
@@ -166,19 +184,52 @@ restore_access() {
     "env /etc/ssx3-lobby/deploy.env 0600"; do
     # shellcheck disable=SC2086
     set -- $pair
+    # Every restore is attempted even if an earlier one fails.
     if [ -f "$BACKUP/$1" ]; then
-      install -m "$3" "$BACKUP/$1" "$2"
+      install -m "$3" "$BACKUP/$1" "$2" || failures=$((failures + 1))
     else
-      rm -f "$2"
+      rm -f "$2" || failures=$((failures + 1))
     fi
   done
-  rm -rf /opt/ssx3-lobby-deploy
+  rm -rf /opt/ssx3-lobby-deploy || failures=$((failures + 1))
   if [ -f "$BACKUP/opt.present" ] && [ -d /opt/ssx3-lobby-deploy.prev ]; then
-    mv /opt/ssx3-lobby-deploy.prev /opt/ssx3-lobby-deploy
+    mv /opt/ssx3-lobby-deploy.prev /opt/ssx3-lobby-deploy || failures=$((failures + 1))
   fi
   systemctl daemon-reload || true
+  # Verify every restored path against its backup and report the
+  # after-hashes; the backup is retained either way.
+  for pair in \
+    "entry /usr/local/sbin/ssx3-deploy-entry" \
+    "sudoers /etc/sudoers.d/ssx3-deploy-entry" \
+    "keys $DEPLOY_HOME/.ssh/authorized_keys" \
+    "env /etc/ssx3-lobby/deploy.env"; do
+    # shellcheck disable=SC2086
+    set -- $pair
+    if [ -f "$BACKUP/$1" ]; then
+      sha256sum "$2" || failures=$((failures + 1))
+      cmp -s "$BACKUP/$1" "$2" || { echo "restore mismatch: $2" >&2; failures=$((failures + 1)); }
+    fi
+  done
+  echo "bootstrap backup retained at $BACKUP (restore failures: $failures)" >&2
   exit 1
 }
+
+# Reject unexpected destination types before anything changes: a
+# directory where a file belongs must stop the promotion here, not
+# halfway through it (round 3's sabotage receipt).
+for dest in /usr/local/sbin/ssx3-deploy-entry /etc/sudoers.d/ssx3-deploy-entry \
+  "$DEPLOY_HOME/.ssh/authorized_keys" /etc/ssx3-lobby/deploy.env; do
+  if [ -e "$dest" ] && [ ! -f "$dest" ]; then
+    echo "destination $dest exists and is not a regular file; refusing to promote" >&2
+    exit 1
+  fi
+done
+if [ -e /opt/ssx3-lobby-deploy ] && [ ! -d /opt/ssx3-lobby-deploy ]; then
+  echo "/opt/ssx3-lobby-deploy exists and is not a directory; refusing" >&2
+  exit 1
+fi
+# Rollback is armed before the first swap from here on.
+trap 'restore_access' ERR
 
 rm -rf /opt/ssx3-lobby-deploy.new
 mkdir -p /opt/ssx3-lobby-deploy.new
@@ -222,12 +273,21 @@ echo "entry: installed"
 # The complete effective grant must be exactly the one entry command.
 python3 - <<'PYEOF' || restore_access
 import subprocess, sys
-out = subprocess.run(["sudo", "-l", "-U", "ssx3-deploy"],
-                     capture_output=True, text=True).stdout
-grants = [ln.strip() for ln in out.splitlines() if "NOPASSWD:" in ln]
+proc = subprocess.run(["sudo", "-l", "-U", "ssx3-deploy"],
+                      capture_output=True, text=True)
+if proc.returncode != 0:
+    print(f"sudo -l failed (rc={proc.returncode})", file=sys.stderr)
+    sys.exit(1)
+if "may run the following commands" not in proc.stdout:
+    print("sudo -l has no command list for the deploy user", file=sys.stderr)
+    sys.exit(1)
+# Effective grants are the indented "(runas) ..." lines that follow
+# the header; anything else in the listing fails the exact compare.
+grants = [ln.strip() for ln in proc.stdout.splitlines()
+          if ln[:1].isspace() and ln.strip().startswith("(")]
 expected = "(root) NOPASSWD: /usr/local/sbin/ssx3-deploy-entry \"\""
 if grants != [expected]:
-    print(f"effective sudo grant is {grants}, expected exactly [{expected}]", file=sys.stderr)
+    print(f"effective sudo grants are {grants}, expected exactly [{expected}]", file=sys.stderr)
     sys.exit(1)
 print("sudoers: exactly the one argument-less entry grant")
 PYEOF
@@ -243,4 +303,7 @@ if [ "$scan_fp" != "$local_fp" ]; then
   restore_access
 fi
 echo "host key scan matches the local fingerprint: $local_fp"
+echo "installed files after bootstrap (after-hashes):"
+sha256sum /usr/local/sbin/ssx3-deploy-entry /etc/sudoers.d/ssx3-deploy-entry \
+  "$DEPLOY_HOME/.ssh/authorized_keys" /etc/ssx3-lobby/deploy.env
 echo "host bootstrap complete (versions recorded above)"

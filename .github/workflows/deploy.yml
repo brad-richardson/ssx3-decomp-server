@@ -127,18 +127,19 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_KNOWN_HOSTS: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}
+          DEPLOY_SSH_HOST_FINGERPRINT: ${{ vars.DEPLOY_SSH_HOST_FINGERPRINT }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           umask 077
           mkdir -p "$HOME/.ssh"
           [ -n "$DEPLOY_SSH_KNOWN_HOSTS" ] || { echo "DEPLOY_SSH_KNOWN_HOSTS repo variable is empty; refusing" >&2; exit 1; }
-          [ -n "${{ vars.DEPLOY_SSH_HOST_FINGERPRINT }}" ] || { echo "DEPLOY_SSH_HOST_FINGERPRINT repo variable is empty; refusing" >&2; exit 1; }
+          [ -n "$DEPLOY_SSH_HOST_FINGERPRINT" ] || { echo "DEPLOY_SSH_HOST_FINGERPRINT repo variable is empty; refusing" >&2; exit 1; }
+          trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
           printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           actual_fp=$(ssh-keygen -lf "$HOME/.ssh/known_hosts" | awk '{print $2}')
-          [ "$actual_fp" = "${{ vars.DEPLOY_SSH_HOST_FINGERPRINT }}" ] || { echo "host key fingerprint mismatch; refusing" >&2; exit 1; }
-          trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
+          [ "$actual_fp" = "$DEPLOY_SSH_HOST_FINGERPRINT" ] || { echo "host key fingerprint mismatch; refusing" >&2; exit 1; }
           cat > "$HOME/.ssh/config" <<EOF
           Host $DEPLOY_SSH_HOST
             HostName $DEPLOY_SSH_HOST

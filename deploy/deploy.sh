@@ -246,6 +246,17 @@ PENDING_MARKER="$STAGING_DIR/pending-recovery"
 
 snapshot_install() {
   if [ "$DEPLOY_MODE" = "fresh" ]; then
+    # Fresh means absent: any live file or a running service is not
+    # a fresh host, and overwriting it would have no snapshot.
+    if [ -e /usr/local/bin/ssx3-lobby ] || [ -f /etc/systemd/system/ssx3-lobby.service ] \
+      || [ -f /etc/ssx3-lobby/lobby.toml ]; then
+      echo "--fresh-install refuses: live lobby files already exist (use a normal deploy, or clear them as an operator first)" >&2
+      return 1
+    fi
+    if [ "$SYSTEMD_MODE" != "none" ] && systemctl cat ssx3-lobby.service >/dev/null 2>&1; then
+      echo "--fresh-install refuses: ssx3-lobby.service already exists" >&2
+      return 1
+    fi
     step "fresh installation: no baseline to snapshot"
     return 0
   fi
@@ -332,9 +343,8 @@ verify_files_match_snapshot() {
   [ "$(stat -c %a /etc/ssx3-lobby/lobby.toml)" = "$(awk '/^config /{print $2}' "$SNAP_DIR/manifest")" ] || { echo "config mode differs" >&2; return 1; }
 }
 
-restore_and_verify() {
-  # Restores all three snapshot files, checking every single step.
-  # Prints the restored binary hash on success; fails otherwise.
+restore_files_only() {
+  # Files + modes from the snapshot, no daemon reload, no restart.
   grep -q '^binary ' "$SNAP_DIR/manifest" || return 1
   grep -q '^unit ' "$SNAP_DIR/manifest" || return 1
   grep -q '^config ' "$SNAP_DIR/manifest" || return 1
@@ -348,6 +358,20 @@ restore_and_verify() {
   install -m "$unit_mode" "$SNAP_DIR/unit" /etc/systemd/system/ssx3-lobby.service || return 1
   install -m "$cfg_mode" -o root -g "$APP_USER" "$SNAP_DIR/config" /etc/ssx3-lobby/lobby.toml || return 1
   verify_files_match_snapshot || return 1
+}
+
+restore_and_verify() {
+  # Restores all three snapshot files, checking every single step.
+  # Prints the restored binary hash on success; fails otherwise.
+  local prev_hash
+  prev_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
+  restore_files_only || return 1
+  # If a lobby is already running exactly these snapshot bytes and
+  # answering healthily, files were all there was to fix: no restart.
+  if verify_running "$prev_hash" >/dev/null 2>&1; then
+    printf '%s\n' "$prev_hash"
+    return 0
+  fi
   if [ "$SYSTEMD_MODE" = "none" ]; then
     if [ -f /tmp/ssx3-lobby.pid ]; then kill "$(cat /tmp/ssx3-lobby.pid)" 2>/dev/null || true; sleep 1; fi
     nohup /usr/local/bin/ssx3-lobby /etc/ssx3-lobby/lobby.toml >/tmp/ssx3-lobby.log 2>&1 &
@@ -416,14 +440,17 @@ if [ -f "$PENDING_MARKER" ] && [ ! -d "$SNAP_DIR" ]; then
   exit 1
 fi
 if [ -f "$PENDING_MARKER" ] && [ -d "$SNAP_DIR" ]; then
-  step "found a pending-recovery marker from an interrupted deploy; restoring it first"
-  if restore_and_verify > "$STAGING_DIR/restored-hash.txt" 2>"$STAGING_DIR/restore.log"; then
+  # Ordinary invocations never restart because of a marker. If the
+  # snapshot bytes are already live and healthy, the marker is stale
+  # bookkeeping; otherwise stop and let the operator recover
+  # explicitly with --recover-only.
+  snap_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
+  if verify_running "$snap_hash" >/dev/null 2>&1; then
     rm -f "$PENDING_MARKER"
-    step "pending recovery completed: $(cat "$STAGING_DIR/restored-hash.txt")"
+    step "pending marker was stale: the snapshot version is already running healthily (no restart)"
   else
-    cat "$STAGING_DIR/restore.log" >&2 || true
     write_status failed-recovery
-    echo "pending recovery failed; refusing to deploy over it" >&2
+    echo "a pending recovery needs a restart; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
     trap - EXIT INT TERM
     exit 1
   fi
@@ -523,7 +550,7 @@ while time.time() < deadline:
         sys.exit(f"idle check failed: cannot read /statusz ({e}); failing closed")
     if not isinstance(status, dict) or "idle" not in status:
         sys.exit("idle check failed: /statusz has no idle field (failing closed)")
-    if status["idle"]:
+    if status.get("idle") is True:
         sys.exit(0)
     time.sleep(15)
 sys.exit("idle-timeout")
@@ -541,7 +568,29 @@ fi
 step "5. snapshot the healthy install and arm the pending marker"
 snapshot_install
 
-step "6. install binary, unit and config (install only the verified bytes)"
+if [ "${WHEN_IDLE:-1}" = 1 ] && [ "$DEPLOY_MODE" != "fresh" ]; then
+  step "6. idle recheck (immediately before mutation)"
+  python3 - "$SYSTEMD_MODE" <<'PYEOF'
+import json, subprocess, sys, urllib.request
+mode = sys.argv[1]
+if mode != "none":
+    out = subprocess.run(["systemctl", "is-active", "ssx3-lobby.service"],
+                         capture_output=True, text=True)
+    if out.stdout.strip() == "inactive":
+        sys.exit(0)
+    if out.stdout.strip() != "active":
+        sys.exit("idle recheck failed: unknown service state (failing closed)")
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8080/statusz", timeout=5) as r:
+        status = json.load(r)
+except Exception as e:
+    sys.exit(f"idle recheck failed: cannot read /statusz ({e}); failing closed")
+if status.get("idle") is not True:
+    sys.exit("idle recheck failed: lobby became busy (no files touched yet beyond the snapshot)")
+PYEOF
+fi
+
+step "7. install binary, unit and config (install only the verified bytes)"
 cp "$BINARY" "$STAGING_DIR/work/install-binary"
 cp "$UNIT" "$STAGING_DIR/work/install-unit"
 MUTATED=1
@@ -552,7 +601,7 @@ sudo_run install -m 0644 "$STAGING_DIR/work/install-unit" /etc/systemd/system/ss
 sudo_run mkdir -p /etc/ssx3-lobby
 sudo_run install -m 0640 -o root -g "$APP_USER" "$STAGED_CONFIG" /etc/ssx3-lobby/lobby.toml
 
-step "7. restart the lobby ($SYSTEMD_MODE mode)"
+step "8. restart the lobby ($SYSTEMD_MODE mode)"
 if [ "$SYSTEMD_MODE" = "none" ]; then
   # shellcheck disable=SC2086,SC2016
   $SUDO sh -c 'if [ -f /tmp/ssx3-lobby.pid ]; then kill "$(cat /tmp/ssx3-lobby.pid)" 2>/dev/null || true; sleep 1; fi; nohup /usr/local/bin/ssx3-lobby /etc/ssx3-lobby/lobby.toml >/tmp/ssx3-lobby.log 2>&1 & echo $! > /tmp/ssx3-lobby.pid'
@@ -562,7 +611,7 @@ else
   sudo_run systemctl restart "$SERVICE"
 fi
 
-step "8. attest the running hash and health-check"
+step "9. attest the running hash and health-check"
 sleep 3
 verify_running "$DIGEST"
 
