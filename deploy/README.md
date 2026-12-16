@@ -1,7 +1,7 @@
 # Running your own lobby host
 
 > [!WARNING]
-> There is no public server, and this folder doesn't point at one. It's for people who want to run their own. The server is experimental and unstable (see the [main README](../README.md)), so keep it to yourself and people you know.
+> There is no public server, and this folder doesn't point at one. It's for people who want to run their own. The lobby is experimental and unstable (see the [main README](../README.md)), so only run it for people you trust.
 
 For playing on one machine you don't need any of this; see "Running it locally" in the main README.
 

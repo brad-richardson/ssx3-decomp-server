@@ -30,13 +30,13 @@ cargo run --release -p ssx3-lobby -- lobby.toml
 
 The example config listens on 127.0.0.1 only: TCP 11000 (directory), 10901 (game), 13505 (buddy) and 8080 (health check), plus one UDP port per racing pair from 3658 up.
 
-The decomp needs its online setting to reach it. That is still a prototype and not in the decomp's main branch; in a build that has it:
+The game's online support is experimental, like the lobby. In a decomp build that has it, `SSX3_ONLINE=<host>:<port>` picks the lobby:
 
 ```sh
 SSX3_ONLINE=127.0.0.1:11000 cargo run --profile game -p ssx3 --bin ssx3
 ```
 
-Keep it local. Never point the game or this server at EA's or anyone else's servers.
+The game can point at any lobby you trust, and [deploy/README.md](deploy/README.md) covers running your own on a host. No EA or official server is involved. A lobby sees everything its players send, so only run it for people you trust.
 
 ## Racing over a bad network
 
