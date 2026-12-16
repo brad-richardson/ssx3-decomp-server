@@ -244,6 +244,12 @@ PY
 
 SNAP_DIR="$STAGING_DIR/snapshot"
 PENDING_MARKER="$STAGING_DIR/pending-recovery"
+# Set before a restore rewrites any live file and cleared only after a
+# successful daemon-reload + restart + verification. Disk matching the
+# snapshot does not prove the process loaded those files (a same-binary
+# config change is invisible to the probes), so while this exists every
+# retry must reload and restart, and ordinary deploys refuse.
+RELOAD_MARKER="$STAGING_DIR/reload-required"
 
 snapshot_install() {
   if [ "$DEPLOY_MODE" = "fresh" ]; then
@@ -252,8 +258,8 @@ snapshot_install() {
     # not there. Anything else is not a fresh host, and overwriting
     # it would have no snapshot.
     local dest
-    for dest in /usr/local/bin/ssx3-lobby /etc/systemd/system/ssx3-lobby.service \
-      /etc/ssx3-lobby/lobby.toml; do
+    for dest in /usr/local/bin/ssx3-lobby "/usr/local/bin/ssx3-lobby.$DIGEST" \
+      /etc/systemd/system/ssx3-lobby.service /etc/ssx3-lobby/lobby.toml; do
       if [ -e "$dest" ] || [ -L "$dest" ]; then
         echo "--fresh-install refuses: $dest already exists" >&2
         return 1
@@ -379,12 +385,21 @@ restore_and_verify() {
   local prev_hash matched_before=0
   prev_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
   # Restart may be skipped only when disk already matched the
-  # snapshot before we touched it: a process can be running the
-  # right binary with a unit or config that differs on disk, and
-  # only a restart reconciles the loaded state with the files.
+  # snapshot before we touched it AND no earlier attempt left a
+  # reload owed: a process can be running the right binary with a
+  # unit or config that differs from disk, and only a reload and
+  # restart reconcile the loaded state with the files.
   if verify_files_match_snapshot >/dev/null 2>&1; then matched_before=1; fi
+  if [ "$matched_before" -ne 1 ]; then
+    # Durable before the first live file changes, so a failed reload
+    # or restart (or a kill) leaves the debt recorded for the retry.
+    printf 'reload required since %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RELOAD_MARKER" || return 1
+    chmod 0600 "$RELOAD_MARKER" || return 1
+    sync "$RELOAD_MARKER" 2>/dev/null || sync
+  fi
   restore_files_only || return 1
-  if [ "$matched_before" -eq 1 ] && verify_running "$prev_hash" >/dev/null 2>&1; then
+  if [ "$matched_before" -eq 1 ] && [ ! -e "$RELOAD_MARKER" ] \
+    && verify_running "$prev_hash" >/dev/null 2>&1; then
     printf '%s\n' "$prev_hash"
     return 0
   fi
@@ -398,7 +413,80 @@ restore_and_verify() {
   fi
   sleep 3
   verify_running "$prev_hash" || return 1
+  rm -f "$RELOAD_MARKER" || return 1
   printf '%s\n' "$prev_hash"
+}
+
+remove_fresh_install() {
+  # Every path below was confirmed absent before this run installed
+  # anything (snapshot_install, fresh mode, under the deploy lock), so
+  # whatever is there now is this run's partial install. Stops and
+  # disables the unit first, checks every step, and proves absence.
+  local rc=0 dest
+  if [ "$SYSTEMD_MODE" = "none" ]; then
+    if [ -f /tmp/ssx3-lobby.pid ]; then kill "$(cat /tmp/ssx3-lobby.pid)" 2>/dev/null || true; fi
+  elif [ -e /etc/systemd/system/ssx3-lobby.service ]; then
+    systemctl stop "$SERVICE" || { echo "fresh cleanup: stop failed" >&2; rc=1; }
+    systemctl disable "$SERVICE" || { echo "fresh cleanup: disable failed" >&2; rc=1; }
+  fi
+  for dest in /usr/local/bin/ssx3-lobby "/usr/local/bin/ssx3-lobby.$DIGEST" \
+    /etc/systemd/system/ssx3-lobby.service /etc/ssx3-lobby/lobby.toml; do
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      rm -f "$dest" || { echo "fresh cleanup: cannot remove $dest" >&2; rc=1; }
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      echo "fresh cleanup: $dest still present" >&2
+      rc=1
+    fi
+  done
+  if [ "$SYSTEMD_MODE" != "none" ]; then
+    systemctl daemon-reload || { echo "fresh cleanup: daemon-reload failed" >&2; rc=1; }
+    if [ -e /etc/systemd/system/multi-user.target.wants/ssx3-lobby.service ] \
+      || [ -L /etc/systemd/system/multi-user.target.wants/ssx3-lobby.service ]; then
+      echo "fresh cleanup: unit still enabled" >&2
+      rc=1
+    fi
+    if systemctl is-active --quiet "$SERVICE"; then
+      echo "fresh cleanup: unit still active" >&2
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
+check_recovery_markers() {
+  # Ordinary invocations only. Returns 0 to proceed; otherwise prints
+  # why and returns 1 (the caller records failed-recovery and stops).
+  # A marker without its snapshot stops deployment outright.
+  if [ -e "$RELOAD_MARKER" ]; then
+    echo "a previous restore still owes a daemon-reload and restart; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
+    return 1
+  fi
+  if [ -f "$PENDING_MARKER" ] && [ ! -d "$SNAP_DIR" ]; then
+    echo "pending-recovery marker has no snapshot; refusing to deploy" >&2
+    return 1
+  fi
+  if [ -f "$PENDING_MARKER" ] && [ -d "$SNAP_DIR" ]; then
+    # Ordinary invocations never restart because of a marker, and the
+    # marker is cleared only when disk and process agree with the
+    # snapshot: all three files match it AND the snapshot binary is
+    # running healthily. A healthy old process can hide a half-swapped
+    # disk (new binary linked, old binary running); that is recovery,
+    # not stale bookkeeping.
+    local snap_hash
+    snap_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
+    if ! verify_files_match_snapshot >/dev/null 2>&1; then
+      echo "pending recovery: installed files differ from the snapshot; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
+      return 1
+    elif verify_running "$snap_hash" >/dev/null 2>&1; then
+      rm -f "$PENDING_MARKER" || return 1
+      step "pending marker was stale: files match the snapshot and it is running healthily (no restart)"
+    else
+      echo "a pending recovery needs a restart; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 recover() {
@@ -408,11 +496,13 @@ recover() {
     # Fresh destinations were confirmed absent at the start, so
     # anything now at those paths is this run's partial install:
     # remove it rather than leaving a partial baseline behind.
-    rm -f "/usr/local/bin/ssx3-lobby.$DIGEST" /usr/local/bin/ssx3-lobby \
-      /etc/systemd/system/ssx3-lobby.service /etc/ssx3-lobby/lobby.toml || true
-    systemctl daemon-reload 2>/dev/null || true
-    write_status failed
-    step "FAIL (exit $status): fresh installation failed; partial install removed"
+    if remove_fresh_install; then
+      write_status failed
+      step "FAIL (exit $status): fresh installation failed; partial install removed and absence verified"
+    else
+      write_status failed-recovery
+      step "FAIL (exit $status): fresh installation failed AND its cleanup failed; host needs manual cleanup (see deploy/README.md)"
+    fi
   elif [ "$status" -ne 0 ] && [ "$MUTATED" -eq 1 ]; then
     step "FAIL (exit $status): restoring the snapshot"
     if restore_and_verify > "$STAGING_DIR/restored-hash.txt" 2>"$STAGING_DIR/restore.log"; then
@@ -435,10 +525,16 @@ trap recover EXIT INT TERM
 # any new release.
 if [ "$DEPLOY_MODE" = "recover" ]; then
   TAG="recovery"
-  if [ ! -f "$PENDING_MARKER" ]; then
+  if [ ! -f "$PENDING_MARKER" ] && [ ! -e "$RELOAD_MARKER" ]; then
     echo "no pending recovery"
     trap - EXIT INT TERM
     exit 0
+  fi
+  if [ ! -d "$SNAP_DIR" ]; then
+    echo "recovery state has no snapshot; host needs manual recovery" >&2
+    write_status failed-recovery
+    trap - EXIT INT TERM
+    exit 1
   fi
   if restore_and_verify > "$STAGING_DIR/restored-hash.txt" 2>"$STAGING_DIR/restore.log"; then
     rm -f "$PENDING_MARKER"
@@ -453,36 +549,11 @@ if [ "$DEPLOY_MODE" = "recover" ]; then
   exit 1
 fi
 
-# A previous run killed mid-deploy leaves the durable marker behind.
-# A marker without its snapshot stops deployment outright.
-if [ -f "$PENDING_MARKER" ] && [ ! -d "$SNAP_DIR" ]; then
+# A previous run killed mid-deploy leaves the durable markers behind.
+if ! check_recovery_markers; then
   write_status failed-recovery
-  echo "pending-recovery marker has no snapshot; refusing to deploy" >&2
   trap - EXIT INT TERM
   exit 1
-fi
-if [ -f "$PENDING_MARKER" ] && [ -d "$SNAP_DIR" ]; then
-  # Ordinary invocations never restart because of a marker, and the
-  # marker is cleared only when disk and process agree with the
-  # snapshot: all three files match it AND the snapshot binary is
-  # running healthily. A healthy old process can hide a half-swapped
-  # disk (new binary linked, old binary running); that is recovery,
-  # not stale bookkeeping.
-  snap_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
-  if ! verify_files_match_snapshot >/dev/null 2>&1; then
-    write_status failed-recovery
-    echo "pending recovery: installed files differ from the snapshot; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
-    trap - EXIT INT TERM
-    exit 1
-  elif verify_running "$snap_hash" >/dev/null 2>&1; then
-    rm -f "$PENDING_MARKER"
-    step "pending marker was stale: files match the snapshot and it is running healthily (no restart)"
-  else
-    write_status failed-recovery
-    echo "a pending recovery needs a restart; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
-    trap - EXIT INT TERM
-    exit 1
-  fi
 fi
 
 write_status deploying

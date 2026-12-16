@@ -26,8 +26,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck deploy/deploy.sh deploy/bootstrap-host.sh deploy/bootstrap-remote.sh deploy/entry/ssx3-deploy-entry deploy/tests/test_entry.sh
+          shellcheck deploy/deploy.sh deploy/bootstrap-host.sh deploy/bootstrap-remote.sh deploy/entry/ssx3-deploy-entry deploy/tests/test_entry.sh deploy/tests/test_recovery.sh
           sh deploy/tests/test_entry.sh
+          bash deploy/tests/test_recovery.sh
           python3 deploy/tests/test_provenance.py
       - run: deploy/tests/retry-instance.sh
       - run: python3 spec/tools/fixtures.py --check

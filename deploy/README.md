@@ -93,11 +93,17 @@ default before any live file is touched, a snapshot of
 binary+unit+config under a durable pending-recovery marker,
 install, attestation, exact health checks, and restore-all-three
 rollback. Every invocation — SSH or a manual root run — takes the
-same deploy lock first. If a deploy is killed outright, the next
-one restores the pending snapshot before proceeding, and an
-operator can do that without a new release:
-`deploy/deploy.sh --recover-only`. The very first install on a
-host, and only that, is `deploy/deploy.sh --fresh-install <tag>`.
+same deploy lock first. If a deploy is killed outright, or a
+restore fails after rewriting files, the next ordinary deploy
+refuses until an operator runs `deploy/deploy.sh --recover-only`.
+A restore that rewrote any file leaves a reload-required marker
+that only a successful daemon-reload, restart and health check
+clears, so a retry reloads even when the files already match. The
+very first install on a host, and only that, is
+`deploy/deploy.sh --fresh-install <tag>`; every destination,
+including the digest-named binary, must be absent, and a failed
+fresh install stops and disables the unit, removes what it
+installed and checks that it is gone.
 
 Setup order (the operator's):
 
