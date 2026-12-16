@@ -637,6 +637,9 @@ struct GameSession {
     /// The Ranked Game choice sent with the waiter's latest search (see
     /// `qmfp_ranked`). Only waiters with the same choice are paired.
     ranked: bool,
+    /// The join check of this player's latest search, set with `ranked`.
+    /// Only equal joins are paired.
+    join: Option<Join>,
     session: Option<String>,
     last_active: Instant,
     writer: GameWriter,
@@ -1271,6 +1274,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             reported_addr,
                             login_stamp: stamp.clone(),
                             waiter_since: None,
+                            join: None,
                             ranked: true,
                             session: None,
                             last_active: Instant::now(),
@@ -1352,6 +1356,13 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             }
             "quik" => {
                 let kind = msg.get("KIND").unwrap_or("").to_string();
+                // The join check: a version or rate that is not this
+                // lobby's own is refused here, before any race loads. The
+                // queue pairs only equal builds (`pick_pair`).
+                let join_refusal = join_refusal(
+                    msg.get(ssx3_lobby_proto::JOIN_VERSION_KEY),
+                    msg.get(ssx3_lobby_proto::JOIN_RATE_KEY),
+                );
                 if persona.is_none() {
                     break;
                 }
@@ -1405,7 +1416,19 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             })
                             .count();
                         let ip_capped = my_waiters >= state.cfg.limits.max_queue_per_ip;
-                        if kind == "DeathRace" && !q.contains(&me) {
+                        if let Some(g) = games.get_mut(&me) {
+                            if join_refusal.is_some() || kind == "*" {
+                                // A refused or canceled search leaves the
+                                // queue (below) and its earlier join with it.
+                                g.join = None;
+                            } else if kind == "DeathRace" {
+                                // What the search is paired by, always
+                                // together: a repeated search refreshes both.
+                                g.join = Some(Join::of(&msg));
+                                g.ranked = qmfp_ranked(msg.get("QMFP"));
+                            }
+                        }
+                        if kind == "DeathRace" && !q.contains(&me) && join_refusal.is_none() {
                             if q.len() >= state.cfg.limits.max_queue {
                                 warn!("quik queue full; echo-only");
                             } else if ip_capped {
@@ -1414,10 +1437,9 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                                 q.push_back(me.clone());
                                 if let Some(g) = games.get_mut(&me) {
                                     g.waiter_since = Some(Instant::now());
-                                    g.ranked = qmfp_ranked(msg.get("QMFP"));
                                 }
                             }
-                        } else if kind == "*" {
+                        } else if kind == "*" || join_refusal.is_some() {
                             // KIND=* is the client giving up
                             // ("Sorry, no users were found for a quickmatch",
                             // ~1200 ticks after its search), not a poll. Pairing a client that gave up
@@ -1428,8 +1450,9 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                                 g.waiter_since = None;
                             }
                         }
-                        if kind == "*" {
-                            // gave up: echo only, never FULL, never paired
+                        if kind == "*" || join_refusal.is_some() {
+                            // gave up, or refused by the join check: echo
+                            // only, never FULL, never paired
                         } else if !q.contains(&me) {
                             full = true; // queue cap refused this quik
                         } else {
@@ -1443,7 +1466,7 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                             }
                         }
                     }
-                    pair_after_echo = kind != "*";
+                    pair_after_echo = kind != "*" && join_refusal.is_none();
                 }
                 let mut echo: Vec<(String, String)> = msg
                     .pairs
@@ -1452,6 +1475,12 @@ async fn handle_game(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     .collect();
                 if full {
                     echo.push(("FULL".to_string(), "1".to_string()));
+                }
+                if let Some(reason) = join_refusal {
+                    echo.push((
+                        ssx3_lobby_proto::JOIN_REFUSAL_KEY.to_string(),
+                        reason.to_string(),
+                    ));
                 }
                 let refs: Vec<(&str, &str)> =
                     echo.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1749,6 +1778,17 @@ async fn handle_buddy(state: Arc<State>, mut stream: TcpStream, peer: SocketAddr
 
 /// Pair the two oldest waiters, if any. HOST = first waiter
 /// (deterministic; the wire leaves HOST selection open).
+/// Why a join is refused, if it is: a stated version or rate that is not
+/// this lobby's own. Unstated fields refuse nothing here (two joins that
+/// state nothing can still pair; a stated and an unstated join cannot).
+fn join_refusal(version: Option<&str>, rate: Option<&str>) -> Option<&'static str> {
+    match (version, rate) {
+        (Some(v), _) if v != ssx3_lobby_proto::JOIN_VERSION => Some("version"),
+        (_, Some(r)) if r != ssx3_lobby_proto::JOIN_RATE => Some("rate"),
+        _ => None,
+    }
+}
+
 /// Called after every quik; holds no lock across .await except via
 /// the relay spawn (which takes its own state clone).
 async fn try_pair(state: &Arc<State>) {
@@ -1785,12 +1825,16 @@ async fn pair_players(state: &Arc<State>, chosen: Option<(String, String)>) {
         // Pick the first eligible pair behind a blocked head
         // instead of stalling the queue. Blocked waiters keep their places
         // and retry on the next quik; dead sessions are dropped.
-        let views: Vec<(String, Option<IpAddr>, bool)> = q
+        let views: Vec<Waiter> = q
             .iter()
             .map(|name| {
                 let g = games.get(name);
-                let ip = g.filter(|g| g.session.is_none()).map(|g| g.peer.ip());
-                (name.clone(), ip, g.is_none_or(|g| g.ranked))
+                Waiter {
+                    name: name.clone(),
+                    ip: g.filter(|g| g.session.is_none()).map(|g| g.peer.ip()),
+                    ranked: g.is_none_or(|g| g.ranked),
+                    join: g.and_then(|g| g.join.clone()),
+                }
             })
             .collect();
         let pair_ips: Vec<(IpAddr, IpAddr)> = state
@@ -2193,16 +2237,49 @@ fn qmfp_ranked(qmfp: Option<&str>) -> bool {
     qmfp.is_none_or(|v| !v.split(',').next().unwrap_or("").trim().is_empty())
 }
 
-/// First eligible pair behind a blocked head (pure,
-/// unit-tested). `waiters` is the queue in order with each waiter's member
-/// IP (`None` = dead session) and ranked choice; only waiters with the same
-/// choice pair, because a ranked and an unranked game set up different races
-/// and desync. `pair_ips` lists existing pairs' member IPs.
+/// The join check a quick-match search states: its build, protocol version
+/// and rate. A field the search leaves out stays `None`; only equal joins
+/// are paired (a stated and an unstated field differ).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Join {
+    build: Option<String>,
+    version: Option<String>,
+    rate: Option<String>,
+}
+
+impl Join {
+    fn of(msg: &ssx3_lobby_proto::Message) -> Join {
+        let field = |key| msg.get(key).map(str::to_string);
+        Join {
+            build: field(ssx3_lobby_proto::JOIN_BUILD_KEY),
+            version: field(ssx3_lobby_proto::JOIN_VERSION_KEY),
+            rate: field(ssx3_lobby_proto::JOIN_RATE_KEY),
+        }
+    }
+}
+
+/// One quick-match waiter as `pick_pair` sees it.
+struct Waiter {
+    name: String,
+    /// Member IP (`None` = dead session).
+    ip: Option<IpAddr>,
+    /// The Ranked Game choice of the waiter's search.
+    ranked: bool,
+    /// The join check of the waiter's search.
+    join: Option<Join>,
+}
+
+/// First eligible pair behind a blocked head (pure, unit-tested).
+/// `waiters` is the queue in order. Two waiters pair only when their ranked
+/// choice is the same (a ranked and an unranked game set up different races
+/// and desync) and their joins (build, version, rate) are equal, so players
+/// on another build never hold up the ones behind them. `pair_ips` lists
+/// existing pairs' member IPs.
 /// Returns the two names in queue order plus dead names to drop. Blocked
 /// waiters are skipped in place (they retry on the next quik); when no pair
 /// is eligible the queue is left untouched apart from dead pruning.
 fn pick_pair(
-    waiters: &[(String, Option<IpAddr>, bool)],
+    waiters: &[Waiter],
     pair_ips: &[(IpAddr, IpAddr)],
     max_pairs: usize,
     egress_capped: bool,
@@ -2210,8 +2287,8 @@ fn pick_pair(
 ) -> (Option<(String, String)>, Vec<String>) {
     let dead: Vec<String> = waiters
         .iter()
-        .filter(|(_, ip, _)| ip.is_none())
-        .map(|(n, _, _)| n.clone())
+        .filter(|w| w.ip.is_none())
+        .map(|w| w.name.clone())
         .collect();
     if pair_ips.len() >= max_pairs || egress_capped {
         return (None, dead);
@@ -2222,24 +2299,24 @@ fn pick_pair(
             .filter(|(a, b)| *a == ip || *b == ip)
             .count()
     };
-    for i in 0..waiters.len() {
-        let Some(a) = waiters[i].1 else {
+    for (i, first) in waiters.iter().enumerate() {
+        let Some(a) = first.ip else {
             continue;
         };
         if on_ip(a) >= max_pairs_per_ip {
             continue;
         }
-        for j in (i + 1)..waiters.len() {
-            let Some(b) = waiters[j].1 else {
+        for second in &waiters[i + 1..] {
+            let Some(b) = second.ip else {
                 continue;
             };
-            if waiters[j].2 != waiters[i].2 {
+            if second.ranked != first.ranked || second.join != first.join {
                 continue;
             }
             if on_ip(b) >= max_pairs_per_ip {
                 continue;
             }
-            return (Some((waiters[i].0.clone(), waiters[j].0.clone())), dead);
+            return (Some((first.name.clone(), second.name.clone())), dead);
         }
     }
     (None, dead)
@@ -2724,6 +2801,108 @@ mod tests {
         assert_eq!(s1.get("OPPO"), Some("rk2"));
     }
 
+    /// End to end: a repeated search that the join check refuses leaves the
+    /// queue, so the next searcher does not pair with its earlier join.
+    #[tokio::test]
+    async fn a_refused_repeat_search_leaves_the_queue() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut a, _ba) = login(&state, lp, gp, bp, "first").await;
+        let (mut b, _bb) = login(&state, lp, gp, bp, "second").await;
+        let search = [("KIND", "DeathRace"), ("QMFP", "1,1,1,1,1")];
+        let wrong = [
+            ("KIND", "DeathRace"),
+            ("QMFP", "1,1,1,1,1"),
+            (ssx3_lobby_proto::JOIN_VERSION_KEY, "999"),
+        ];
+        async fn quiet(g: &mut Script) -> bool {
+            tokio::time::timeout(Duration::from_millis(300), g.recv())
+                .await
+                .is_err()
+        }
+        a.send(types::QUIK, &search).await;
+        let e = a.recv().await;
+        a.expect(&e, "quik");
+        a.send(types::QUIK, &wrong).await;
+        let e = a.recv().await;
+        a.expect(&e, "quik");
+        assert!(e.get(ssx3_lobby_proto::JOIN_REFUSAL_KEY).is_some());
+        assert!(!state.queue.lock().unwrap().contains(&"first".to_string()));
+        b.send(types::QUIK, &search).await;
+        let e = b.recv().await;
+        b.expect(&e, "quik");
+        assert!(quiet(&mut a).await, "a refused search must not be paired");
+        assert!(quiet(&mut b).await, "nobody compatible is waiting");
+    }
+
+    /// End to end: a search that was canceled leaves nothing behind that a
+    /// room challenge is compared on, so a player who searched and gave up
+    /// can still race a player who never searched.
+    #[tokio::test]
+    async fn a_canceled_search_does_not_stand_in_the_way_of_a_room_challenge() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut a, _ba) = login(&state, lp, gp, bp, "searcher").await;
+        let (mut b, _bb) = login(&state, lp, gp, bp, "roomer").await;
+        let search = [
+            ("KIND", "DeathRace"),
+            ("QMFP", "1,1,1,1,1"),
+            (ssx3_lobby_proto::JOIN_BUILD_KEY, "abc123-desktop"),
+            (
+                ssx3_lobby_proto::JOIN_VERSION_KEY,
+                ssx3_lobby_proto::JOIN_VERSION,
+            ),
+            (ssx3_lobby_proto::JOIN_RATE_KEY, ssx3_lobby_proto::JOIN_RATE),
+        ];
+        a.send(types::QUIK, &search).await;
+        a.until("quik").await;
+        a.send(types::QUIK, &[("KIND", "*")]).await;
+        a.until("quik").await;
+        assert!(state.games.lock().unwrap()["searcher"].join.is_none());
+
+        let room = [("NAME", "Beginner.Mine")];
+        a.send(rooms::ROOM, &room).await;
+        a.until("room").await;
+        a.send(rooms::MOVE, &room).await;
+        a.until("move").await;
+        b.send(rooms::MOVE, &room).await;
+        b.until("move").await;
+        a.send(types::CHAL, &[("PERS", "roomer"), ("HOST", "1")])
+            .await;
+        a.until("chal").await;
+        b.send(types::CHAL, &[("PERS", "searcher"), ("HOST", "0")])
+            .await;
+        let e = b.until("chal").await;
+        assert_eq!(e.get("MODE"), Some("play"));
+        let sb = b.until("+ses").await;
+        let sa = a.until("+ses").await;
+        assert_eq!(sa.get("OPPO"), Some("roomer"));
+        assert_eq!(sb.get("OPPO"), Some("searcher"));
+    }
+
+    /// End to end: a repeated search updates its Ranked choice with its join,
+    /// so a waiter who switched Ranked off pairs with an unranked searcher.
+    #[tokio::test]
+    async fn a_repeated_search_updates_its_ranked_choice() {
+        let (state, lp, gp, bp) = boot("off").await;
+        let (mut a, _ba) = login(&state, lp, gp, bp, "switcher").await;
+        let (mut b, _bb) = login(&state, lp, gp, bp, "unranked").await;
+        let ranked = [("KIND", "DeathRace"), ("QMFP", "1,1,1,1,1")];
+        let unranked = [("KIND", "DeathRace"), ("QMFP", ",1,1,1,1")];
+        a.send(types::QUIK, &ranked).await;
+        let e = a.recv().await;
+        a.expect(&e, "quik");
+        a.send(types::QUIK, &unranked).await;
+        let e = a.recv().await;
+        a.expect(&e, "quik");
+        b.send(types::QUIK, &unranked).await;
+        let e = b.recv().await;
+        b.expect(&e, "quik");
+        let s1 = a.recv().await;
+        a.expect(&s1, "+ses");
+        let s2 = b.recv().await;
+        b.expect(&s2, "+ses");
+        assert_eq!(s1.get("OPPO"), Some("unranked"));
+    }
+
     async fn enroll(sock: &tokio::net::UdpSocket, relay: &str, role: u8, token: &str) -> [u8; 8] {
         let mut hello = relay::REG_MAGIC.to_vec();
         hello.push(role);
@@ -3149,6 +3328,25 @@ mod tests {
         drop(held);
     }
 
+    #[test]
+    fn join_refusal_names_version_then_rate() {
+        assert_eq!(join_refusal(Some("2"), Some("120")), Some("version"));
+        assert_eq!(join_refusal(Some("1"), Some("60")), Some("rate"));
+        assert_eq!(join_refusal(Some("2"), Some("60")), Some("version"));
+        assert_eq!(join_refusal(Some("1"), Some("120")), None);
+        assert_eq!(join_refusal(None, None), None);
+        assert_eq!(join_refusal(None, Some("60")), Some("rate"));
+    }
+
+    fn waiter(name: &str, ip: Option<IpAddr>, ranked: bool) -> Waiter {
+        Waiter {
+            name: name.to_string(),
+            ip,
+            ranked,
+            join: None,
+        }
+    }
+
     /// The pairer finds the first eligible pair behind a
     /// blocked head instead of stalling the queue.
     #[test]
@@ -3158,26 +3356,20 @@ mod tests {
         let c: IpAddr = "192.0.2.3".parse().unwrap();
         // One pair already on a's IP with cap 1: a1/a2 blocked, b1/c1 pair.
         let w = vec![
-            ("a1".to_string(), Some(a), true),
-            ("a2".to_string(), Some(a), true),
-            ("b1".to_string(), Some(b), true),
-            ("c1".to_string(), Some(c), true),
+            waiter("a1", Some(a), true),
+            waiter("a2", Some(a), true),
+            waiter("b1", Some(b), true),
+            waiter("c1", Some(c), true),
         ];
         let (pick, dead) = pick_pair(&w, &[(a, a)], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         assert!(dead.is_empty());
         // Eligible head pairs first.
-        let w = vec![
-            ("b1".to_string(), Some(b), true),
-            ("c1".to_string(), Some(c), true),
-        ];
+        let w = vec![waiter("b1", Some(b), true), waiter("c1", Some(c), true)];
         let (pick, _) = pick_pair(&w, &[], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         // Global ceilings block everybody but still report the dead.
-        let w = vec![
-            ("gone".to_string(), None, true),
-            ("b1".to_string(), Some(b), true),
-        ];
+        let w = vec![waiter("gone", None, true), waiter("b1", Some(b), true)];
         let (pick, dead) = pick_pair(&w, &[], 0, false, 1);
         assert_eq!(pick, None);
         assert_eq!(dead, vec!["gone".to_string()]);
@@ -3185,18 +3377,15 @@ mod tests {
         assert_eq!(pick, None);
         // Dead sessions are pruned while the live pair behind them is picked.
         let w = vec![
-            ("gone".to_string(), None, true),
-            ("b1".to_string(), Some(b), true),
-            ("c1".to_string(), Some(c), true),
+            waiter("gone", None, true),
+            waiter("b1", Some(b), true),
+            waiter("c1", Some(c), true),
         ];
         let (pick, dead) = pick_pair(&w, &[], 98, false, 1);
         assert_eq!(pick, Some(("b1".to_string(), "c1".to_string())));
         assert_eq!(dead, vec!["gone".to_string()]);
         // Everyone capped: no pick, nothing pruned.
-        let w = vec![
-            ("a1".to_string(), Some(a), true),
-            ("a2".to_string(), Some(a), true),
-        ];
+        let w = vec![waiter("a1", Some(a), true), waiter("a2", Some(a), true)];
         let (pick, dead) = pick_pair(&w, &[(a, a)], 98, false, 1);
         assert_eq!(pick, None);
         assert!(dead.is_empty());
@@ -3207,7 +3396,7 @@ mod tests {
     #[test]
     fn pick_pair_matches_ranked_choice() {
         let ip = |n: u8| -> IpAddr { format!("192.0.2.{n}").parse().unwrap() };
-        let w = |name: &str, n: u8, ranked: bool| (name.to_string(), Some(ip(n)), ranked);
+        let w = |name: &str, n: u8, ranked: bool| waiter(name, Some(ip(n)), ranked);
         let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
         // Mixed waiters alone never pair, in either order.
         let (pick, _) = pick_pair(&[w("r", 1, true), w("u", 2, false)], &[], 98, false, 1);
@@ -3226,6 +3415,30 @@ mod tests {
         let q = [w("u1", 1, false), w("r1", 2, true), w("r2", 3, true)];
         let (pick, _) = pick_pair(&q, &[], 98, false, 1);
         assert_eq!(pick, pair("r1", "r2"));
+    }
+
+    /// Only equal joins pair, and an incompatible head never holds up a
+    /// compatible pair behind it.
+    #[test]
+    fn pick_pair_matches_join() {
+        let ip = |n: u8| -> IpAddr { format!("192.0.2.{n}").parse().unwrap() };
+        let w = |name: &str, n: u8, build: &str| Waiter {
+            join: Some(Join {
+                build: Some(build.to_string()),
+                version: Some("1".to_string()),
+                rate: Some("120".to_string()),
+            }),
+            ..waiter(name, Some(ip(n)), true)
+        };
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        let (pick, _) = pick_pair(&[w("x", 1, "aaa"), w("y", 2, "bbb")], &[], 98, false, 1);
+        assert_eq!(pick, None);
+        let q = [w("x", 1, "aaa"), w("y", 2, "bbb"), w("z", 3, "bbb")];
+        let (pick, _) = pick_pair(&q, &[], 98, false, 1);
+        assert_eq!(pick, pair("y", "z"));
+        let q = [w("x", 1, "aaa"), w("y", 2, "bbb"), w("z", 3, "aaa")];
+        let (pick, _) = pick_pair(&q, &[], 98, false, 1);
+        assert_eq!(pick, pair("x", "z"));
     }
 
     /// The ranked choice is the first `QMFP` field: `1` on, empty off.

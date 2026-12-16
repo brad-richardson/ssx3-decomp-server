@@ -23,6 +23,18 @@ use std::str::Utf8Error;
 /// 12-byte header length. Minimum legal message size.
 pub const HEADER_LEN: usize = 12;
 
+/// The join check: a quick-match `quik` carries the joining build (`S3B`),
+/// the race-link protocol version (`S3V`) and the game rate (`S3R`). Online
+/// races run at one fixed rate for every client; a lobby refuses a join
+/// whose version or rate is not its own, and pairs only equal builds,
+/// before any race loads.
+pub const JOIN_BUILD_KEY: &str = "S3B";
+pub const JOIN_VERSION_KEY: &str = "S3V";
+pub const JOIN_RATE_KEY: &str = "S3R";
+pub const JOIN_REFUSAL_KEY: &str = "S3NO";
+pub const JOIN_VERSION: &str = "1";
+pub const JOIN_RATE: &str = "120";
+
 /// Fixture maximum is 1144 bytes (`rank`); 4096 leaves room for
 /// longer race results while bounding admission memory.
 pub const MAX_MESSAGE_SIZE: usize = 4096;
