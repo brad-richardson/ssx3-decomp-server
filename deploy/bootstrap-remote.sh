@@ -14,7 +14,16 @@ COSIGN_SHA256_ARM64="bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d
 COSIGN_PATH="/usr/local/bin/cosign"
 DEPLOY_USER="ssx3-deploy"
 DEPLOY_HOME="/var/lib/ssx3-deploy-ssh"
-BACKUP="/var/lib/ssx3-deploy/bootstrap-backup"
+BACKUP="/var/lib/ssx3-deploy/bootstrap-backup/run-$(date +%Y%m%dT%H%M%S)-$$"
+
+tree_manifest() {
+  (cd "$1" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2)
+}
+
+# What this run has actually moved, per path. Restore touches only
+# these; an untouched live path is never deleted or rewritten.
+MOVED_ENTRY=0 MOVED_SUDOERS=0 MOVED_KEYS=0 MOVED_ENV=0
+LIVE_DISPLACED=0 TREE_INSTALLED=0 PREV_DISPLACED=0
 FILES="
 deploy/deploy.sh
 deploy/bootstrap-remote.sh
@@ -159,7 +168,8 @@ install -d -m 0755 -o root -g root /var/lib/ssx3-deploy
 install -d -m 0700 -o root -g root /var/lib/ssx3-deploy/staging /var/lib/ssx3-deploy/tuf
 
 # Snapshot the whole access state; failure restores it together.
-rm -rf "$BACKUP"
+# Each run keeps its own backup directory; earlier backups and the
+# previous tree generation (.prev) are never deleted by a new run.
 mkdir -p "$BACKUP"
 chmod 0700 "$BACKUP"
 for pair in \
@@ -171,45 +181,76 @@ for pair in \
   set -- $pair
   if [ -f "$1" ]; then cp -p "$1" "$BACKUP/$2"; else echo absent > "$BACKUP/$2.absent"; fi
 done
-if [ -d /opt/ssx3-lobby-deploy ]; then touch "$BACKUP/opt.present"; fi
+if [ -d /opt/ssx3-lobby-deploy ]; then
+  touch "$BACKUP/opt.present"
+  tree_manifest /opt/ssx3-lobby-deploy > "$BACKUP/tree.manifest"
+fi
+if [ -d /opt/ssx3-lobby-deploy.prev ]; then
+  touch "$BACKUP/prev.present"
+  tree_manifest /opt/ssx3-lobby-deploy.prev > "$BACKUP/prev.manifest"
+fi
 
 restore_access() {
   trap - ERR
-  echo "bootstrap failed; restoring entry, grant, key, env and tree together" >&2
+  echo "bootstrap failed; restoring only what this run moved" >&2
   local failures=0
-  for pair in \
-    "entry /usr/local/sbin/ssx3-deploy-entry 0755" \
-    "sudoers /etc/sudoers.d/ssx3-deploy-entry 0440" \
-    "keys $DEPLOY_HOME/.ssh/authorized_keys 0644" \
-    "env /etc/ssx3-lobby/deploy.env 0600"; do
-    # shellcheck disable=SC2086
-    set -- $pair
+  verify_tree() {
+    # $1 = live dir, $2 = recorded manifest, $3 = label
+    if [ ! -f "$2" ]; then return 0; fi
+    if [ ! -d "$1" ]; then
+      echo "restore mismatch: $3 tree absent" >&2
+      failures=$((failures + 1))
+      return 0
+    fi
+    tree_manifest "$1" > "$BACKUP/verify.tmp"
+    if cmp -s "$BACKUP/verify.tmp" "$2"; then
+      echo "restored $3 tree verified (manifest $(sha256sum "$2" | awk '{print $1}'))"
+    else
+      echo "restore mismatch: $3 tree" >&2
+      failures=$((failures + 1))
+    fi
+  }
+  restore_one() {
+    # $1 = backup name, $2 = destination, $3 = mode, $4 = moved flag
+    if [ "$4" -ne 1 ]; then return 0; fi
     # Every restore is attempted even if an earlier one fails.
     if [ -f "$BACKUP/$1" ]; then
       install -m "$3" "$BACKUP/$1" "$2" || failures=$((failures + 1))
-    else
-      rm -f "$2" || failures=$((failures + 1))
-    fi
-  done
-  rm -rf /opt/ssx3-lobby-deploy || failures=$((failures + 1))
-  if [ -f "$BACKUP/opt.present" ] && [ -d /opt/ssx3-lobby-deploy.prev ]; then
-    mv /opt/ssx3-lobby-deploy.prev /opt/ssx3-lobby-deploy || failures=$((failures + 1))
-  fi
-  systemctl daemon-reload || true
-  # Verify every restored path against its backup and report the
-  # after-hashes; the backup is retained either way.
-  for pair in \
-    "entry /usr/local/sbin/ssx3-deploy-entry" \
-    "sudoers /etc/sudoers.d/ssx3-deploy-entry" \
-    "keys $DEPLOY_HOME/.ssh/authorized_keys" \
-    "env /etc/ssx3-lobby/deploy.env"; do
-    # shellcheck disable=SC2086
-    set -- $pair
-    if [ -f "$BACKUP/$1" ]; then
       sha256sum "$2" || failures=$((failures + 1))
       cmp -s "$BACKUP/$1" "$2" || { echo "restore mismatch: $2" >&2; failures=$((failures + 1)); }
+    else
+      rm -f "$2" || failures=$((failures + 1))
+      if [ -e "$2" ]; then
+        echo "restore mismatch: $2 should be absent" >&2
+        failures=$((failures + 1))
+      else
+        echo "restored absent: $2"
+      fi
     fi
-  done
+  }
+  restore_one entry /usr/local/sbin/ssx3-deploy-entry 0755 "$MOVED_ENTRY"
+  restore_one sudoers /etc/sudoers.d/ssx3-deploy-entry 0440 "$MOVED_SUDOERS"
+  restore_one keys "$DEPLOY_HOME/.ssh/authorized_keys" 0644 "$MOVED_KEYS"
+  restore_one env /etc/ssx3-lobby/deploy.env 0600 "$MOVED_ENV"
+  # Tree: undo only this run's renames, in reverse order.
+  if [ "$TREE_INSTALLED" -eq 1 ]; then
+    rm -rf /opt/ssx3-lobby-deploy || failures=$((failures + 1))
+  fi
+  if [ "$LIVE_DISPLACED" -eq 1 ]; then
+    mv /opt/ssx3-lobby-deploy.prev /opt/ssx3-lobby-deploy || failures=$((failures + 1))
+  fi
+  if [ "$PREV_DISPLACED" -eq 1 ]; then
+    mv "$BACKUP/tree-prev-displaced" /opt/ssx3-lobby-deploy.prev || failures=$((failures + 1))
+  fi
+  if [ "$TREE_INSTALLED" -eq 1 ] || [ "$LIVE_DISPLACED" -eq 1 ]; then
+    verify_tree /opt/ssx3-lobby-deploy "$BACKUP/tree.manifest" live
+  else
+    verify_tree /opt/ssx3-lobby-deploy "$BACKUP/tree.manifest" untouched-live
+  fi
+  if [ "$PREV_DISPLACED" -eq 1 ]; then
+    verify_tree /opt/ssx3-lobby-deploy.prev "$BACKUP/prev.manifest" prev
+  fi
+  systemctl daemon-reload || true
   echo "bootstrap backup retained at $BACKUP (restore failures: $failures)" >&2
   exit 1
 }
@@ -237,22 +278,33 @@ cp -R deploy /opt/ssx3-lobby-deploy.new/
 chown -R root:root /opt/ssx3-lobby-deploy.new
 chmod 0755 /opt/ssx3-lobby-deploy.new/deploy/deploy.sh \
   /opt/ssx3-lobby-deploy.new/deploy/entry/ssx3-deploy-entry
+# Renames, tracked so restore undoes exactly these and nothing else.
+# A pre-existing .prev is this host's previous generation: it is
+# displaced into the backup, never deleted by this run.
+if [ -d /opt/ssx3-lobby-deploy.prev ]; then
+  mv /opt/ssx3-lobby-deploy.prev "$BACKUP/tree-prev-displaced"
+  PREV_DISPLACED=1
+fi
 if [ -d /opt/ssx3-lobby-deploy ]; then
-  rm -rf /opt/ssx3-lobby-deploy.prev
   mv /opt/ssx3-lobby-deploy /opt/ssx3-lobby-deploy.prev
+  LIVE_DISPLACED=1
 fi
 mv /opt/ssx3-lobby-deploy.new /opt/ssx3-lobby-deploy
+TREE_INSTALLED=1
 
 mkdir -p /etc/ssx3-lobby /usr/local/sbin
+MOVED_ENTRY=1
 install -m 0755 /opt/ssx3-lobby-deploy/deploy/entry/ssx3-deploy-entry /usr/local/sbin/ssx3-deploy-entry || restore_access
+MOVED_SUDOERS=1
 install -m 0440 /opt/ssx3-lobby-deploy/deploy/sudoers/ssx3-deploy-entry /etc/sudoers.d/ssx3-deploy-entry || restore_access
 visudo -c /etc/sudoers.d/ssx3-deploy-entry || restore_access
 case "$KEY_MODE" in
-  replace) install -m 0644 -o root -g root deploy-authorized_keys "$DEPLOY_HOME/.ssh/authorized_keys" || restore_access ;;
-  remove) rm -f "$DEPLOY_HOME/.ssh/authorized_keys" ;;
+  replace) MOVED_KEYS=1; install -m 0644 -o root -g root deploy-authorized_keys "$DEPLOY_HOME/.ssh/authorized_keys" || restore_access ;;
+  remove) MOVED_KEYS=1; rm -f "$DEPLOY_HOME/.ssh/authorized_keys" ;;
   keep) : ;;
 esac
 if [ -s deploy.env ]; then
+  MOVED_ENV=1
   install -m 0600 -o root -g root deploy.env /etc/ssx3-lobby/deploy.env || restore_access
 fi
 
@@ -304,6 +356,22 @@ if [ "$scan_fp" != "$local_fp" ]; then
 fi
 echo "host key scan matches the local fingerprint: $local_fp"
 echo "installed files after bootstrap (after-hashes):"
-sha256sum /usr/local/sbin/ssx3-deploy-entry /etc/sudoers.d/ssx3-deploy-entry \
-  "$DEPLOY_HOME/.ssh/authorized_keys" /etc/ssx3-lobby/deploy.env
+sha256sum /usr/local/sbin/ssx3-deploy-entry /etc/sudoers.d/ssx3-deploy-entry
+# Absence is an expected end state here, not a hash failure: the key
+# is gone after an explicit revocation, and the env exists only when
+# the operator supplied ADVERTISE_IP.
+if [ "$KEY_MODE" = "remove" ]; then
+  if [ -e "$DEPLOY_HOME/.ssh/authorized_keys" ]; then
+    echo "deploy key still present after explicit revocation" >&2
+    restore_access
+  fi
+  echo "deploy key: absent (revoked)"
+else
+  sha256sum "$DEPLOY_HOME/.ssh/authorized_keys"
+fi
+if [ -f /etc/ssx3-lobby/deploy.env ]; then
+  sha256sum /etc/ssx3-lobby/deploy.env
+else
+  echo "deploy env: absent (no ADVERTISE_IP supplied)"
+fi
 echo "host bootstrap complete (versions recorded above)"
