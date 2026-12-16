@@ -21,9 +21,10 @@
 #      without restarting anything on a timeout;
 #   5. snapshot the healthy installed binary/unit/config with modes
 #      (preflight: the snapshot must be the version now running),
-#      arm the durable pending-recovery marker, install, restart,
-#      attest and health-check; any failure restores all three files
-#      and re-verifies, and only then reports rolled-back.
+#      recheck idleness, arm the durable pending-recovery marker,
+#      install, restart, attest and health-check; any failure
+#      restores all three files and re-verifies, and only then
+#      reports rolled-back.
 #
 # Environment:
 #   CONFIG/UNIT       repo files (defaults under deploy/)
@@ -243,10 +244,40 @@ PY
 
 SNAP_DIR="$STAGING_DIR/snapshot"
 PENDING_MARKER="$STAGING_DIR/pending-recovery"
+# Set before a restore rewrites any live file and cleared only after a
+# successful daemon-reload + restart + verification. Disk matching the
+# snapshot does not prove the process loaded those files (a same-binary
+# config change is invisible to the probes), so while this exists every
+# retry must reload and restart, and ordinary deploys refuse.
+RELOAD_MARKER="$STAGING_DIR/reload-required"
 
 snapshot_install() {
   if [ "$DEPLOY_MODE" = "fresh" ]; then
-    step "fresh installation: no baseline to snapshot"
+    # Fresh means confirmed absent: every destination (any type,
+    # dangling links included) and the unit itself must be provably
+    # not there. Anything else is not a fresh host, and overwriting
+    # it would have no snapshot.
+    local dest
+    for dest in /usr/local/bin/ssx3-lobby "/usr/local/bin/ssx3-lobby.$DIGEST" \
+      /etc/systemd/system/ssx3-lobby.service /etc/ssx3-lobby/lobby.toml; do
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        echo "--fresh-install refuses: $dest already exists" >&2
+        return 1
+      fi
+    done
+    if [ "$SYSTEMD_MODE" != "none" ]; then
+      if systemctl cat ssx3-lobby.service >/dev/null 2>&1; then
+        echo "--fresh-install refuses: ssx3-lobby.service already exists" >&2
+        return 1
+      fi
+      local load_state
+      load_state=$(systemctl show ssx3-lobby.service --property=LoadState --value 2>/dev/null || echo unknown)
+      if [ "$load_state" != "not-found" ]; then
+        echo "--fresh-install refuses: unit load state is $load_state, not confirmed absent" >&2
+        return 1
+      fi
+    fi
+    step "fresh installation: all destinations confirmed absent, no baseline to snapshot"
     return 0
   fi
   # A production deploy requires a complete baseline; a partial one
@@ -256,7 +287,7 @@ snapshot_install() {
   [ -f /etc/systemd/system/ssx3-lobby.service ] || missing="$missing unit"
   [ -f /etc/ssx3-lobby/lobby.toml ] || missing="$missing config"
   if [ -n "$missing" ]; then
-    echo "incomplete production baseline (missing:$missing); run once with --fresh-install instead" >&2
+    echo "incomplete production baseline (missing:$missing); an operator must restore the missing files, or clear every destination before --fresh-install (which requires confirmed absence)" >&2
     return 1
   fi
   # Preflight: the snapshot must be the version that is running
@@ -313,10 +344,9 @@ snapshot_install() {
   rm -rf "$STAGING_DIR/snapshot.prev"
   if [ -d "$SNAP_DIR" ]; then mv "$SNAP_DIR" "$STAGING_DIR/snapshot.prev"; fi
   mv "$new_dir" "$SNAP_DIR"
-  if [ "$DEPLOY_MODE" != "fresh" ]; then
-    printf 'tag=%s\n' "$TAG" > "$PENDING_MARKER"
-    chmod 0600 "$PENDING_MARKER"
-  fi
+  # The pending marker is armed by the caller, after the final idle
+  # recheck: recovery state must not exist for a deploy that has not
+  # yet passed its last pre-mutation check.
 }
 
 verify_files_match_snapshot() {
@@ -332,9 +362,8 @@ verify_files_match_snapshot() {
   [ "$(stat -c %a /etc/ssx3-lobby/lobby.toml)" = "$(awk '/^config /{print $2}' "$SNAP_DIR/manifest")" ] || { echo "config mode differs" >&2; return 1; }
 }
 
-restore_and_verify() {
-  # Restores all three snapshot files, checking every single step.
-  # Prints the restored binary hash on success; fails otherwise.
+restore_files_only() {
+  # Files + modes from the snapshot, no daemon reload, no restart.
   grep -q '^binary ' "$SNAP_DIR/manifest" || return 1
   grep -q '^unit ' "$SNAP_DIR/manifest" || return 1
   grep -q '^config ' "$SNAP_DIR/manifest" || return 1
@@ -348,6 +377,32 @@ restore_and_verify() {
   install -m "$unit_mode" "$SNAP_DIR/unit" /etc/systemd/system/ssx3-lobby.service || return 1
   install -m "$cfg_mode" -o root -g "$APP_USER" "$SNAP_DIR/config" /etc/ssx3-lobby/lobby.toml || return 1
   verify_files_match_snapshot || return 1
+}
+
+restore_and_verify() {
+  # Restores all three snapshot files, checking every single step.
+  # Prints the restored binary hash on success; fails otherwise.
+  local prev_hash matched_before=0
+  prev_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
+  # Restart may be skipped only when disk already matched the
+  # snapshot before we touched it AND no earlier attempt left a
+  # reload owed: a process can be running the right binary with a
+  # unit or config that differs from disk, and only a reload and
+  # restart reconcile the loaded state with the files.
+  if verify_files_match_snapshot >/dev/null 2>&1; then matched_before=1; fi
+  if [ "$matched_before" -ne 1 ]; then
+    # Durable before the first live file changes, so a failed reload
+    # or restart (or a kill) leaves the debt recorded for the retry.
+    printf 'reload required since %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RELOAD_MARKER" || return 1
+    chmod 0600 "$RELOAD_MARKER" || return 1
+    sync "$RELOAD_MARKER" 2>/dev/null || sync
+  fi
+  restore_files_only || return 1
+  if [ "$matched_before" -eq 1 ] && [ ! -e "$RELOAD_MARKER" ] \
+    && verify_running "$prev_hash" >/dev/null 2>&1; then
+    printf '%s\n' "$prev_hash"
+    return 0
+  fi
   if [ "$SYSTEMD_MODE" = "none" ]; then
     if [ -f /tmp/ssx3-lobby.pid ]; then kill "$(cat /tmp/ssx3-lobby.pid)" 2>/dev/null || true; sleep 1; fi
     nohup /usr/local/bin/ssx3-lobby /etc/ssx3-lobby/lobby.toml >/tmp/ssx3-lobby.log 2>&1 &
@@ -358,15 +413,96 @@ restore_and_verify() {
   fi
   sleep 3
   verify_running "$prev_hash" || return 1
+  rm -f "$RELOAD_MARKER" || return 1
   printf '%s\n' "$prev_hash"
+}
+
+remove_fresh_install() {
+  # Every path below was confirmed absent before this run installed
+  # anything (snapshot_install, fresh mode, under the deploy lock), so
+  # whatever is there now is this run's partial install. Stops and
+  # disables the unit first, checks every step, and proves absence.
+  local rc=0 dest
+  if [ "$SYSTEMD_MODE" = "none" ]; then
+    if [ -f /tmp/ssx3-lobby.pid ]; then kill "$(cat /tmp/ssx3-lobby.pid)" 2>/dev/null || true; fi
+  elif [ -e /etc/systemd/system/ssx3-lobby.service ]; then
+    systemctl stop "$SERVICE" || { echo "fresh cleanup: stop failed" >&2; rc=1; }
+    systemctl disable "$SERVICE" || { echo "fresh cleanup: disable failed" >&2; rc=1; }
+  fi
+  for dest in /usr/local/bin/ssx3-lobby "/usr/local/bin/ssx3-lobby.$DIGEST" \
+    /etc/systemd/system/ssx3-lobby.service /etc/ssx3-lobby/lobby.toml; do
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      rm -f "$dest" || { echo "fresh cleanup: cannot remove $dest" >&2; rc=1; }
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      echo "fresh cleanup: $dest still present" >&2
+      rc=1
+    fi
+  done
+  if [ "$SYSTEMD_MODE" != "none" ]; then
+    systemctl daemon-reload || { echo "fresh cleanup: daemon-reload failed" >&2; rc=1; }
+    if [ -e /etc/systemd/system/multi-user.target.wants/ssx3-lobby.service ] \
+      || [ -L /etc/systemd/system/multi-user.target.wants/ssx3-lobby.service ]; then
+      echo "fresh cleanup: unit still enabled" >&2
+      rc=1
+    fi
+    if systemctl is-active --quiet "$SERVICE"; then
+      echo "fresh cleanup: unit still active" >&2
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
+check_recovery_markers() {
+  # Ordinary invocations only. Returns 0 to proceed; otherwise prints
+  # why and returns 1 (the caller records failed-recovery and stops).
+  # A marker without its snapshot stops deployment outright.
+  if [ -e "$RELOAD_MARKER" ]; then
+    echo "a previous restore still owes a daemon-reload and restart; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
+    return 1
+  fi
+  if [ -f "$PENDING_MARKER" ] && [ ! -d "$SNAP_DIR" ]; then
+    echo "pending-recovery marker has no snapshot; refusing to deploy" >&2
+    return 1
+  fi
+  if [ -f "$PENDING_MARKER" ] && [ -d "$SNAP_DIR" ]; then
+    # Ordinary invocations never restart because of a marker, and the
+    # marker is cleared only when disk and process agree with the
+    # snapshot: all three files match it AND the snapshot binary is
+    # running healthily. A healthy old process can hide a half-swapped
+    # disk (new binary linked, old binary running); that is recovery,
+    # not stale bookkeeping.
+    local snap_hash
+    snap_hash=$(sha256sum "$SNAP_DIR/binary" | awk '{print $1}')
+    if ! verify_files_match_snapshot >/dev/null 2>&1; then
+      echo "pending recovery: installed files differ from the snapshot; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
+      return 1
+    elif verify_running "$snap_hash" >/dev/null 2>&1; then
+      rm -f "$PENDING_MARKER" || return 1
+      step "pending marker was stale: files match the snapshot and it is running healthily (no restart)"
+    else
+      echo "a pending recovery needs a restart; refusing on an ordinary invocation - run deploy.sh --recover-only" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 recover() {
   local status=$?
   trap - EXIT INT TERM
   if [ "$status" -ne 0 ] && [ "$MUTATED" -eq 1 ] && [ "$DEPLOY_MODE" = "fresh" ]; then
-    write_status failed
-    step "FAIL (exit $status): fresh installation failed before completion; nothing to restore"
+    # Fresh destinations were confirmed absent at the start, so
+    # anything now at those paths is this run's partial install:
+    # remove it rather than leaving a partial baseline behind.
+    if remove_fresh_install; then
+      write_status failed
+      step "FAIL (exit $status): fresh installation failed; partial install removed and absence verified"
+    else
+      write_status failed-recovery
+      step "FAIL (exit $status): fresh installation failed AND its cleanup failed; host needs manual cleanup (see deploy/README.md)"
+    fi
   elif [ "$status" -ne 0 ] && [ "$MUTATED" -eq 1 ]; then
     step "FAIL (exit $status): restoring the snapshot"
     if restore_and_verify > "$STAGING_DIR/restored-hash.txt" 2>"$STAGING_DIR/restore.log"; then
@@ -389,10 +525,16 @@ trap recover EXIT INT TERM
 # any new release.
 if [ "$DEPLOY_MODE" = "recover" ]; then
   TAG="recovery"
-  if [ ! -f "$PENDING_MARKER" ]; then
+  if [ ! -f "$PENDING_MARKER" ] && [ ! -e "$RELOAD_MARKER" ]; then
     echo "no pending recovery"
     trap - EXIT INT TERM
     exit 0
+  fi
+  if [ ! -d "$SNAP_DIR" ]; then
+    echo "recovery state has no snapshot; host needs manual recovery" >&2
+    write_status failed-recovery
+    trap - EXIT INT TERM
+    exit 1
   fi
   if restore_and_verify > "$STAGING_DIR/restored-hash.txt" 2>"$STAGING_DIR/restore.log"; then
     rm -f "$PENDING_MARKER"
@@ -407,26 +549,11 @@ if [ "$DEPLOY_MODE" = "recover" ]; then
   exit 1
 fi
 
-# A previous run killed mid-deploy leaves the durable marker behind.
-# A marker without its snapshot stops deployment outright.
-if [ -f "$PENDING_MARKER" ] && [ ! -d "$SNAP_DIR" ]; then
+# A previous run killed mid-deploy leaves the durable markers behind.
+if ! check_recovery_markers; then
   write_status failed-recovery
-  echo "pending-recovery marker has no snapshot; refusing to deploy" >&2
   trap - EXIT INT TERM
   exit 1
-fi
-if [ -f "$PENDING_MARKER" ] && [ -d "$SNAP_DIR" ]; then
-  step "found a pending-recovery marker from an interrupted deploy; restoring it first"
-  if restore_and_verify > "$STAGING_DIR/restored-hash.txt" 2>"$STAGING_DIR/restore.log"; then
-    rm -f "$PENDING_MARKER"
-    step "pending recovery completed: $(cat "$STAGING_DIR/restored-hash.txt")"
-  else
-    cat "$STAGING_DIR/restore.log" >&2 || true
-    write_status failed-recovery
-    echo "pending recovery failed; refusing to deploy over it" >&2
-    trap - EXIT INT TERM
-    exit 1
-  fi
 fi
 
 write_status deploying
@@ -523,7 +650,7 @@ while time.time() < deadline:
         sys.exit(f"idle check failed: cannot read /statusz ({e}); failing closed")
     if not isinstance(status, dict) or "idle" not in status:
         sys.exit("idle check failed: /statusz has no idle field (failing closed)")
-    if status["idle"]:
+    if status.get("idle") is True:
         sys.exit(0)
     time.sleep(15)
 sys.exit("idle-timeout")
@@ -541,7 +668,52 @@ fi
 step "5. snapshot the healthy install and arm the pending marker"
 snapshot_install
 
-step "6. install binary, unit and config (install only the verified bytes)"
+if [ "${WHEN_IDLE:-1}" = 1 ] && [ "$DEPLOY_MODE" != "fresh" ]; then
+  step "6. idle recheck (immediately before mutation)"
+  python3 - "$SYSTEMD_MODE" <<'PYEOF'
+import json, subprocess, sys, time, urllib.error, urllib.request
+mode = sys.argv[1]
+if mode != "none":
+    out = subprocess.run(["systemctl", "is-active", "ssx3-lobby.service"],
+                         capture_output=True, text=True)
+    if out.stdout.strip() == "inactive":
+        sys.exit(0)
+    if out.stdout.strip() != "active":
+        sys.exit("idle recheck failed: unknown service state (failing closed)")
+# The lobby rate-limits /healthz and /statusz together at one
+# request per second per IP, and the snapshot preflight just used
+# that budget. A 429 here is not evidence about idleness: retry it
+# within a bounded deadline and require a fresh 200 whose idle is
+# the literal JSON true before anything mutates.
+deadline = time.time() + 90
+while True:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8080/statusz", timeout=5) as r:
+            if r.status != 200:
+                sys.exit("idle recheck failed: /statusz is not 200 (failing closed)")
+            status = json.load(r)
+        break
+    except SystemExit:
+        raise
+    except urllib.error.HTTPError as e:
+        if e.code == 429 and time.time() < deadline:
+            time.sleep(2)
+            continue
+        sys.exit(f"idle recheck failed: /statusz returned {e.code} (failing closed)")
+    except Exception as e:
+        sys.exit(f"idle recheck failed: cannot read /statusz ({e}); failing closed")
+if not isinstance(status, dict) or status.get("idle") is not True:
+    sys.exit("idle recheck failed: lobby is not idle (no files touched yet beyond the snapshot)")
+PYEOF
+fi
+
+# Last pre-mutation step passed: arm the durable recovery marker.
+if [ "$DEPLOY_MODE" != "fresh" ]; then
+  printf 'tag=%s\n' "$TAG" > "$PENDING_MARKER"
+  chmod 0600 "$PENDING_MARKER"
+fi
+
+step "7. install binary, unit and config (install only the verified bytes)"
 cp "$BINARY" "$STAGING_DIR/work/install-binary"
 cp "$UNIT" "$STAGING_DIR/work/install-unit"
 MUTATED=1
@@ -552,7 +724,7 @@ sudo_run install -m 0644 "$STAGING_DIR/work/install-unit" /etc/systemd/system/ss
 sudo_run mkdir -p /etc/ssx3-lobby
 sudo_run install -m 0640 -o root -g "$APP_USER" "$STAGED_CONFIG" /etc/ssx3-lobby/lobby.toml
 
-step "7. restart the lobby ($SYSTEMD_MODE mode)"
+step "8. restart the lobby ($SYSTEMD_MODE mode)"
 if [ "$SYSTEMD_MODE" = "none" ]; then
   # shellcheck disable=SC2086,SC2016
   $SUDO sh -c 'if [ -f /tmp/ssx3-lobby.pid ]; then kill "$(cat /tmp/ssx3-lobby.pid)" 2>/dev/null || true; sleep 1; fi; nohup /usr/local/bin/ssx3-lobby /etc/ssx3-lobby/lobby.toml >/tmp/ssx3-lobby.log 2>&1 & echo $! > /tmp/ssx3-lobby.pid'
@@ -562,9 +734,21 @@ else
   sudo_run systemctl restart "$SERVICE"
 fi
 
-step "8. attest the running hash and health-check"
+step "9. attest the running hash and health-check"
 sleep 3
 verify_running "$DIGEST"
+
+# Recovery state is cleared only when the disk agrees with what is
+# running: all three installed files must equal the new release.
+if [ "$DEPLOY_MODE" != "fresh" ]; then
+  new_bin_hash=$(sha256sum "$(readlink -f /usr/local/bin/ssx3-lobby)" | awk '{print $1}')
+  if [ "$new_bin_hash" != "$DIGEST" ] \
+    || ! cmp -s /etc/systemd/system/ssx3-lobby.service "$STAGING_DIR/work/install-unit" \
+    || ! cmp -s /etc/ssx3-lobby/lobby.toml "$STAGED_CONFIG"; then
+    echo "installed files do not all match the new release; keeping the pending marker for recovery" >&2
+    exit 1
+  fi
+fi
 
 trap - EXIT INT TERM
 rm -f "$PENDING_MARKER"

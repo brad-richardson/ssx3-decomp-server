@@ -47,5 +47,13 @@ if [ -f /etc/ssx3-lobby/deploy.env ]; then
 fi
 
 echo "deploying $tag at $commit"
-ADVERTISE_IP="$ADVERTISE_IP" TUF_ROOT=/var/lib/ssx3-deploy/tuf \
-  EXPECTED_COMMIT="$commit" /opt/ssx3-lobby-deploy/deploy/deploy.sh "$tag"
+# Explicit minimal environment: nothing inherited from the SSH
+# session or sudo reaches the deploy (no verifier, release, lock,
+# execution or idle overrides).
+exec env -i \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  HOME=/root \
+  ADVERTISE_IP="$ADVERTISE_IP" \
+  TUF_ROOT=/var/lib/ssx3-deploy/tuf \
+  EXPECTED_COMMIT="$commit" \
+  /opt/ssx3-lobby-deploy/deploy/deploy.sh "$tag"

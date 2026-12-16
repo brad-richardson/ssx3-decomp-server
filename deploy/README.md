@@ -14,7 +14,7 @@ For playing on one machine you don't need any of this; see "Running it locally" 
 | `oci/` | OpenTofu files for one small Arm host on Oracle Cloud, with its network, firewall and a spending alert. |
 | `scripts/deploy-lobby.sh` | Installs or updates the server on a host over ssh, then checks that it answers. |
 | `deploy.sh` | Root deploy for one release tag: download, compute the digest, verify sha256 and the provenance bundle, snapshot, install, attest, health-check, restore on failure. |
-| `entry/ssx3-deploy-entry` | The SSH forced command: reads only `SSH_ORIGINAL_COMMAND` (`deploy vX.Y.Z <commit>`), takes a root flock, runs `deploy.sh` synchronously and returns its exit code. |
+| `entry/ssx3-deploy-entry` | The SSH forced command: reads only `SSH_ORIGINAL_COMMAND` (`deploy vX.Y.Z <commit>`), takes no lock itself (`deploy.sh` takes the shared deploy lock), runs it synchronously and returns its exit code. |
 | `bootstrap-host.sh` + `bootstrap-remote.sh` | One-time host install over the operator's existing ssh: explicit file list, pinned cosign, deploy user/key/sudoers (versions recorded). |
 | `scripts/rollback-lobby.sh` | Goes back to the binary and config that the last deploy replaced. |
 | `scripts/harden-host.sh` | Key-only ssh and automatic security updates. The `oci/` host already has this. |
@@ -62,9 +62,10 @@ not opened anywhere new: the security list keeps it home-IP-only,
 and the tunnel reaches sshd on localhost.
 
 On the host, sshd needs no configuration change at all. The
-dedicated `ssx3-deploy` user (locked password, `/usr/sbin/nologin`
-shell, home that holds only the key slot) has exactly one key, in a
-root-owned `authorized_keys`, restricted at the key itself:
+dedicated `ssx3-deploy` user (locked password, `/bin/bash` only
+because sshd runs a forced command through the user's shell, home
+that holds only the key slot) has exactly one key, in a root-owned
+`authorized_keys`, restricted at the key itself:
 
     restrict,command="sudo -n /usr/local/sbin/ssx3-deploy-entry" ssh-ed25519 …
 
@@ -92,11 +93,17 @@ default before any live file is touched, a snapshot of
 binary+unit+config under a durable pending-recovery marker,
 install, attestation, exact health checks, and restore-all-three
 rollback. Every invocation — SSH or a manual root run — takes the
-same deploy lock first. If a deploy is killed outright, the next
-one restores the pending snapshot before proceeding, and an
-operator can do that without a new release:
-`deploy/deploy.sh --recover-only`. The very first install on a
-host, and only that, is `deploy/deploy.sh --fresh-install <tag>`.
+same deploy lock first. If a deploy is killed outright, or a
+restore fails after rewriting files, the next ordinary deploy
+refuses until an operator runs `deploy/deploy.sh --recover-only`.
+A restore that rewrote any file leaves a reload-required marker
+that only a successful daemon-reload, restart and health check
+clears, so a retry reloads even when the files already match. The
+very first install on a host, and only that, is
+`deploy/deploy.sh --fresh-install <tag>`; every destination,
+including the digest-named binary, must be absent, and a failed
+fresh install stops and disables the unit, removes what it
+installed and checks that it is gone.
 
 Setup order (the operator's):
 

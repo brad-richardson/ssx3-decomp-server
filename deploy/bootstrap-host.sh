@@ -30,7 +30,9 @@ TARGET="${TARGET:?set TARGET to user@host}"
 DEPLOY_SSH_PUBLIC_KEY="${DEPLOY_SSH_PUBLIC_KEY:-}"
 ADVERTISE_IP="${ADVERTISE_IP:-}"
 SSH_KEY="${SSH_KEY:-}"
-SSH_OPTS=(-o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+# The operator connects over their already-trusted connection: strict
+# checking against their existing known_hosts, never accept-new here.
+SSH_OPTS=(-o ConnectTimeout=10 -o StrictHostKeyChecking=yes)
 if [ -n "$SSH_KEY" ]; then
   SSH_OPTS+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
 fi
@@ -77,8 +79,19 @@ try:
     blob = base64.b64decode(parts[1], validate=True)
 except Exception:
     sys.exit("DEPLOY_SSH_PUBLIC_KEY blob is not valid base64")
-if len(blob) < 40 or not blob.endswith(b""):
-    sys.exit("DEPLOY_SSH_PUBLIC_KEY blob is too short")
+# Parse the SSH wire format (RFC 8709 section 4): a length-prefixed
+# "ssh-ed25519" string and a 32-byte key, nothing else.
+import struct
+if len(blob) < 4:
+    sys.exit("DEPLOY_SSH_PUBLIC_KEY blob is truncated")
+(name_len,) = struct.unpack(">I", blob[:4])
+name = blob[4:4 + name_len]
+rest = blob[4 + name_len:]
+if name != b"ssh-ed25519" or len(rest) < 4:
+    sys.exit("DEPLOY_SSH_PUBLIC_KEY is not an Ed25519 key blob")
+(key_len,) = struct.unpack(">I", rest[:4])
+if key_len != 32 or len(rest) != 4 + 32:
+    sys.exit("DEPLOY_SSH_PUBLIC_KEY key must be exactly 32 bytes")
 PYEOF
   echo replace > "$KEY_MODE_FILE"
   printf 'restrict,command="sudo -n /usr/local/sbin/ssx3-deploy-entry" %s\n' "$DEPLOY_SSH_PUBLIC_KEY" > "$stage/ssx3-bootstrap/deploy-authorized_keys"
@@ -137,8 +150,10 @@ Host bootstrap done. Remaining one-time steps for the operator:
 2. GitHub: "production" environment secrets CF_ACCESS_CLIENT_ID,
    CF_ACCESS_CLIENT_SECRET and DEPLOY_SSH_KEY (the private half of
    the key whose public half bootstrap installed); repository
-   variable DEPLOY_SSH_KNOWN_HOSTS = the host key line bootstrap
-   printed above (host name ssx-ssh.bradr.dev).
+   variables DEPLOY_SSH_KNOWN_HOSTS (the host key line bootstrap
+   printed above, host name ssx-ssh.bradr.dev) and
+   DEPLOY_SSH_HOST_FINGERPRINT (the printed fingerprint, verified
+   against that key line independently before it is set).
 3. LAST, add the tunnel route: Zero Trust -> Networks -> Tunnels ->
    the existing tunnel the host's cloudflared-ssx3-health unit
    serves -> Public Hostnames -> Add: subdomain "ssx-ssh", domain
