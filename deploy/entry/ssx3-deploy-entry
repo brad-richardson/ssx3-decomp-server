@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Forced command for the ssx3-deploy SSH key (root-owned, installed
+# at /usr/local/sbin/ssx3-deploy-entry). It runs as root through the
+# one sudoers rule; the key itself carries restrict + this command,
+# so there is no shell, forwarding, agent, X11 or PTY to reach.
+#
+# Input comes ONLY from SSH_ORIGINAL_COMMAND, and the whole string
+# must full-match one line of exactly this shape:
+#
+#   deploy v<1-3 digits>.<1-3 digits>.<1-3 digits> <40-hex commit>
+#
+# Anything else — extra fields, surrounding whitespace, tabs,
+# newlines, shell text — is refused before anything runs. The string
+# is matched, never evaluated. deploy.sh takes the shared deploy
+# lock itself as its first step, so SSH and manual invocations are
+# serialized by the same lock; this script just validates and calls
+# it synchronously, streaming its log and returning its exit code.
+set -u
+
+fail() {
+  echo "ssx3-deploy-entry: $1" >&2
+  exit "${2:-64}"
+}
+
+[ "$#" -eq 0 ] || fail "arguments are not accepted" 64
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+[ -n "$cmd" ] || fail "no command (this key only deploys)" 64
+
+fields=$(printf '%s' "$cmd" | python3 -c '
+import re, sys
+cmd = sys.stdin.read()
+m = re.fullmatch(r"deploy (v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}) ([0-9a-f]{40})", cmd)
+if not m:
+    sys.exit(1)
+print(m.group(1), m.group(2))
+') || fail "expected exactly: deploy <tag> <commit>" 64
+
+tag=$(printf '%s' "$fields" | cut -d' ' -f1)
+commit=$(printf '%s' "$fields" | cut -d' ' -f2)
+
+# The one operator value the deploy needs from the host file.
+ADVERTISE_IP=""
+if [ -f /etc/ssx3-lobby/deploy.env ]; then
+  ADVERTISE_IP=$(sed -n 's/^ADVERTISE_IP=//p' /etc/ssx3-lobby/deploy.env | head -n 1)
+fi
+
+echo "deploying $tag at $commit"
+ADVERTISE_IP="$ADVERTISE_IP" TUF_ROOT=/var/lib/ssx3-deploy/tuf \
+  EXPECTED_COMMIT="$commit" /opt/ssx3-lobby-deploy/deploy/deploy.sh "$tag"
